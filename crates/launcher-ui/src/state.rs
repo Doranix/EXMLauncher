@@ -331,12 +331,12 @@ pub struct CatalogState {
     pub hits: Vec<ContentSearchHit>,
     pub total: u32,
     pub loading: bool,
-    /// Проєкти, що прямо зараз завантажуються (блокування повторного кліку + індикатор, #13).
-    pub installing_ids: HashSet<String>,
-    /// Проєкти, успішно встановлені у цій сесії (миттєвий бейдж «✓ Встановлено», #13).
-    pub installed_session_ids: HashSet<String>,
-    /// Помилка встановлення по `project_id` для показу прямо на картці (#13).
-    pub failed_ids: HashMap<String, String>,
+    /// Проєкти, що прямо зараз завантажуються для конкретного інстансу (`None` = модпак, #13, #23).
+    pub installing_ids: HashSet<(Option<InstanceId>, String)>,
+    /// Проєкти, успішно встановлені у цій сесії для конкретного інстансу (#13, #23).
+    pub installed_session_ids: HashSet<(Option<InstanceId>, String)>,
+    /// Помилка встановлення по `(Option<InstanceId>, project_id)` для показу прямо на картці (#13, #23).
+    pub failed_ids: HashMap<(Option<InstanceId>, String), String>,
 }
 
 impl Default for CatalogState {

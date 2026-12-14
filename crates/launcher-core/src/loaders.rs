@@ -123,13 +123,13 @@ pub async fn list_loader_versions(
         LoaderKind::Vanilla | LoaderKind::LiteLoader => Ok(Vec::new()),
         LoaderKind::Fabric => {
             let url = format!("{FABRIC_META_BASE}/versions/loader/{mc}");
-            let entries: Vec<FabricLoaderEntry> = http
-                .get(&url)
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
+            let resp = http.get(&url).send().await?;
+            if resp.status() == reqwest::StatusCode::BAD_REQUEST
+                || resp.status() == reqwest::StatusCode::NOT_FOUND
+            {
+                return Ok(Vec::new());
+            }
+            let entries: Vec<FabricLoaderEntry> = resp.error_for_status()?.json().await?;
             let mut stable: Vec<String> = entries
                 .iter()
                 .filter(|e| e.loader.stable)
@@ -145,13 +145,13 @@ pub async fn list_loader_versions(
         }
         LoaderKind::Quilt => {
             let url = format!("{QUILT_META_BASE}/versions/loader/{mc}");
-            let entries: Vec<QuiltLoaderEntry> = http
-                .get(&url)
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
+            let resp = http.get(&url).send().await?;
+            if resp.status() == reqwest::StatusCode::BAD_REQUEST
+                || resp.status() == reqwest::StatusCode::NOT_FOUND
+            {
+                return Ok(Vec::new());
+            }
+            let entries: Vec<QuiltLoaderEntry> = resp.error_for_status()?.json().await?;
             Ok(entries.into_iter().map(|e| e.loader.version).collect())
         }
         LoaderKind::NeoForge => {

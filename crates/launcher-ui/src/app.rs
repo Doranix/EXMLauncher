@@ -290,10 +290,9 @@ impl App {
             .instances
             .iter()
             .any(|i| matches!(i.state, InstanceState::Running { .. }));
-        // Автоматична економія ресурсів: зупиняємо 30 FPS перемальовку, коли запущено гру,
-        // вікно не у фокусі або увімкнено «Режим слабкого ПК».
-        let allow_anim =
-            !self.global_config.low_spec_mode && self.window_focused && !any_game_running;
+        // Автоматична економія ресурсів: зупиняємо 30 FPS перемальовку, коли запущено гру
+        // або увімкнено «Режим слабкого ПК» (не залежимо від frameless focus на Windows, #29).
+        let allow_anim = !self.global_config.low_spec_mode && !any_game_running;
         let has_fresh_toast = self
             .toasts
             .iter()
@@ -588,6 +587,47 @@ impl App {
         });
     }
 
+    /// Автоматично переносить поточний `settings_draft` у `global_config` і зберігає в `config.toml` (#32).
+    fn persist_settings_draft(&mut self) {
+        let mut cfg = self.global_config.clone();
+        cfg.theme = self.theme_kind.config_key().to_owned();
+        cfg.background_style = self.background_style.config_key().to_owned();
+        cfg.rail_pinned = self.rail_pinned;
+        cfg.default_memory = MemorySettings {
+            min_mib: self.settings_draft.min_mem_mib,
+            max_mib: self.settings_draft.max_mem_mib,
+        };
+        cfg.interceptor_enabled = self.settings_draft.interceptor_enabled;
+        cfg.prefer_discrete_gpu = self.settings_draft.prefer_discrete_gpu;
+        cfg.hide_on_launch = self.settings_draft.hide_on_launch;
+        cfg.enable_hd_skins = self.settings_draft.enable_hd_skins;
+        cfg.jvm_profile = self.settings_draft.jvm_profile;
+        cfg.disable_telemetry = self.settings_draft.disable_telemetry;
+        cfg.enable_wayland = self.settings_draft.enable_wayland;
+        cfg.enable_gamemode = self.settings_draft.enable_gamemode;
+        cfg.enable_mangohud = self.settings_draft.enable_mangohud;
+        cfg.enable_discord_rpc = self.settings_draft.enable_discord_rpc;
+        cfg.preset_ukrainian_lang = self.settings_draft.preset_ukrainian_lang;
+        cfg.preset_disable_auto_jump = self.settings_draft.preset_disable_auto_jump;
+        cfg.preset_mute_music = self.settings_draft.preset_mute_music;
+        cfg.auto_ram_enabled = self.settings_draft.auto_ram_enabled;
+        cfg.low_spec_mode = self.settings_draft.low_spec_mode;
+        cfg.auto_check_updates = self.settings_draft.auto_check_updates;
+        cfg.animated_wallpaper = self.settings_draft.animated_wallpaper;
+        cfg.max_concurrent_downloads = self
+            .settings_draft
+            .max_downloads
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(24)
+            .clamp(1, 32);
+        cfg.watched_dirs = self.settings_draft.watched_dirs.clone();
+        self.global_config = cfg.clone();
+        self.send_core(CoreCommand::UpdateGlobalConfig {
+            config: Box::new(cfg),
+        });
+    }
+
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             // ───────────── Навігація і тема ─────────────
@@ -612,10 +652,16 @@ impl App {
                     }
                     Section::Friends => self.send_core(CoreCommand::RefreshSocial),
                     Section::Servers => self.send_core(CoreCommand::RefreshServers),
-                    Section::Catalog if self.catalog.target_instance.is_none() => {
-                        self.catalog.target_instance = self
-                            .selected_instance
-                            .or_else(|| self.instances.first().map(|i| i.id));
+                    Section::Catalog => {
+                        let target_valid = self
+                            .catalog
+                            .target_instance
+                            .is_some_and(|tid| self.instances.iter().any(|i| i.id == tid));
+                        if !target_valid {
+                            self.catalog.target_instance = self
+                                .selected_instance
+                                .or_else(|| self.instances.first().map(|i| i.id));
+                        }
                     }
                     _ => {}
                 }
@@ -755,6 +801,7 @@ impl App {
             Message::SelectInstance(id) => {
                 self.section = Section::Home;
                 self.selected_instance = Some(id);
+                self.catalog.target_instance = Some(id);
                 self.send_core(CoreCommand::GetInstanceDetail { id });
                 Task::none()
             }
@@ -850,6 +897,16 @@ impl App {
             Message::ConfirmDeleteInstance(id) => {
                 self.confirm_delete = None;
                 self.active_tasks.retain(|t| t.instance_id != Some(id));
+                self.catalog.installing_ids.retain(|(inst, _)| *inst != Some(id));
+                self.catalog.installed_session_ids.retain(|(inst, _)| *inst != Some(id));
+                self.catalog.failed_ids.retain(|(inst, _), _| *inst != Some(id));
+                if self.catalog.target_instance == Some(id) {
+                    self.catalog.target_instance = self
+                        .instances
+                        .iter()
+                        .find(|i| i.id != id)
+                        .map(|i| i.id);
+                }
                 if self
                     .opened_detail
                     .as_ref()
@@ -1386,10 +1443,11 @@ impl App {
                     self.push_toast(ToastKind::Warn, "Спочатку створіть інстанс.");
                     return Task::none();
                 };
-                if !self.catalog.installing_ids.insert(project_id.clone()) {
+                let cat_key = (Some(target_id), project_id.clone());
+                if !self.catalog.installing_ids.insert(cat_key.clone()) {
                     return Task::none();
                 }
-                self.catalog.failed_ids.remove(&project_id);
+                self.catalog.failed_ids.remove(&cat_key);
                 let title_hint = self
                     .catalog
                     .hits
@@ -1786,6 +1844,7 @@ impl App {
             }
             Message::SettingsMinMemSlider(v) => {
                 self.settings_draft.min_mem_mib = v.min(self.settings_draft.max_mem_mib);
+                self.persist_settings_draft();
                 Task::none()
             }
             Message::SettingsMaxMemSlider(v) => {
@@ -1793,82 +1852,93 @@ impl App {
                 if self.settings_draft.min_mem_mib > v {
                     self.settings_draft.min_mem_mib = v;
                 }
+                self.persist_settings_draft();
                 Task::none()
             }
             Message::SettingsToggleInterceptor(b) => {
                 self.settings_draft.interceptor_enabled = b;
+                self.persist_settings_draft();
                 Task::none()
             }
             Message::SettingsToggleDiscreteGpu(b) => {
                 self.settings_draft.prefer_discrete_gpu = b;
+                self.persist_settings_draft();
                 Task::none()
             }
             Message::SettingsToggleHideOnLaunch(b) => {
                 self.settings_draft.hide_on_launch = b;
+                self.persist_settings_draft();
                 Task::none()
             }
             Message::SettingsToggleHdSkins(b) => {
                 self.settings_draft.enable_hd_skins = b;
+                self.persist_settings_draft();
                 Task::none()
             }
             Message::SettingsJvmProfileSelected(prof) => {
                 self.settings_draft.jvm_profile = prof;
+                self.persist_settings_draft();
                 Task::none()
             }
             Message::SettingsToggleDisableTelemetry(b) => {
                 self.settings_draft.disable_telemetry = b;
+                self.persist_settings_draft();
                 Task::none()
             }
             Message::SettingsToggleWayland(b) => {
                 self.settings_draft.enable_wayland = b;
+                self.persist_settings_draft();
                 Task::none()
             }
             Message::SettingsToggleGameMode(b) => {
                 self.settings_draft.enable_gamemode = b;
+                self.persist_settings_draft();
                 Task::none()
             }
             Message::SettingsToggleMangoHud(b) => {
                 self.settings_draft.enable_mangohud = b;
+                self.persist_settings_draft();
                 Task::none()
             }
             Message::SettingsToggleDiscordRpc(b) => {
                 self.settings_draft.enable_discord_rpc = b;
+                self.persist_settings_draft();
                 Task::none()
             }
             Message::SettingsTogglePresetUkLang(b) => {
                 self.settings_draft.preset_ukrainian_lang = b;
+                self.persist_settings_draft();
                 Task::none()
             }
             Message::SettingsTogglePresetNoAutoJump(b) => {
                 self.settings_draft.preset_disable_auto_jump = b;
+                self.persist_settings_draft();
                 Task::none()
             }
             Message::SettingsTogglePresetMuteMusic(b) => {
                 self.settings_draft.preset_mute_music = b;
+                self.persist_settings_draft();
                 Task::none()
             }
             Message::SettingsToggleAutoRam(b) => {
                 self.settings_draft.auto_ram_enabled = b;
+                self.persist_settings_draft();
                 Task::none()
             }
             Message::SettingsToggleLowSpecMode(b) => {
                 self.settings_draft.low_spec_mode = b;
-                self.global_config.low_spec_mode = b;
                 if b {
                     self.animated_wallpaper = false;
                     self.settings_draft.animated_wallpaper = false;
-                    self.global_config.animated_wallpaper = false;
                     self.background_style = BackgroundStyle::Gradient;
-                    self.global_config.background_style = "gradient".to_owned();
                     self.backdrop_cache.clear();
                 }
-                self.send_core(CoreCommand::UpdateGlobalConfig {
-                    config: Box::new(self.global_config.clone()),
-                });
+                self.persist_settings_draft();
                 Task::none()
             }
             Message::SettingsToggleAutoCheckUpdates(b) => {
                 self.settings_draft.auto_check_updates = b;
+                self.persist_settings_draft();
                 Task::none()
             }
             Message::CheckForUpdates => {
@@ -1927,14 +1997,13 @@ impl App {
             Message::SettingsToggleAnimatedWallpaper(b) => {
                 self.settings_draft.animated_wallpaper = b;
                 self.animated_wallpaper = b;
-                self.global_config.animated_wallpaper = b;
-                self.send_core(CoreCommand::UpdateGlobalConfig {
-                    config: Box::new(self.global_config.clone()),
-                });
+                self.backdrop_cache.clear();
+                self.persist_settings_draft();
                 Task::none()
             }
             Message::SettingsMaxDownloadsChanged(v) => {
                 self.settings_draft.max_downloads = v;
+                self.persist_settings_draft();
                 Task::none()
             }
             Message::SettingsPickWatchedDir => Task::perform(
@@ -1952,52 +2021,19 @@ impl App {
                     && !self.settings_draft.watched_dirs.contains(&dir)
                 {
                     self.settings_draft.watched_dirs.push(dir);
+                    self.persist_settings_draft();
                 }
                 Task::none()
             }
             Message::SettingsRemoveWatchedDir(idx) => {
                 if idx < self.settings_draft.watched_dirs.len() {
                     self.settings_draft.watched_dirs.remove(idx);
+                    self.persist_settings_draft();
                 }
                 Task::none()
             }
             Message::SaveGlobalSettings => {
-                let mut cfg = self.global_config.clone();
-                cfg.theme = self.theme_kind.config_key().to_owned();
-                cfg.default_memory = MemorySettings {
-                    min_mib: self.settings_draft.min_mem_mib,
-                    max_mib: self.settings_draft.max_mem_mib,
-                };
-                cfg.interceptor_enabled = self.settings_draft.interceptor_enabled;
-                cfg.prefer_discrete_gpu = self.settings_draft.prefer_discrete_gpu;
-                cfg.hide_on_launch = self.settings_draft.hide_on_launch;
-                cfg.enable_hd_skins = self.settings_draft.enable_hd_skins;
-                cfg.jvm_profile = self.settings_draft.jvm_profile;
-                cfg.disable_telemetry = self.settings_draft.disable_telemetry;
-                cfg.enable_wayland = self.settings_draft.enable_wayland;
-                cfg.enable_gamemode = self.settings_draft.enable_gamemode;
-                cfg.enable_mangohud = self.settings_draft.enable_mangohud;
-                cfg.enable_discord_rpc = self.settings_draft.enable_discord_rpc;
-                cfg.preset_ukrainian_lang = self.settings_draft.preset_ukrainian_lang;
-                cfg.preset_disable_auto_jump = self.settings_draft.preset_disable_auto_jump;
-                cfg.preset_mute_music = self.settings_draft.preset_mute_music;
-                cfg.auto_ram_enabled = self.settings_draft.auto_ram_enabled;
-                cfg.low_spec_mode = self.settings_draft.low_spec_mode;
-                cfg.auto_check_updates = self.settings_draft.auto_check_updates;
-                cfg.animated_wallpaper = self.settings_draft.animated_wallpaper;
-                cfg.max_concurrent_downloads = self
-                    .settings_draft
-                    .max_downloads
-                    .trim()
-                    .parse::<usize>()
-                    .unwrap_or(24)
-                    .clamp(1, 32);
-                cfg.watched_dirs = self.settings_draft.watched_dirs.clone();
-
-                self.global_config = cfg.clone();
-                self.send_core(CoreCommand::UpdateGlobalConfig {
-                    config: Box::new(cfg),
-                });
+                self.persist_settings_draft();
                 self.push_toast(ToastKind::Success, "Налаштування збережено.");
                 Task::none()
             }
@@ -2362,10 +2398,11 @@ impl App {
                 Task::none()
             }
             Message::InstallOnlineModpack(platform, project_id, title) => {
-                if !self.catalog.installing_ids.insert(project_id.clone()) {
+                let cat_key = (None, project_id.clone());
+                if !self.catalog.installing_ids.insert(cat_key.clone()) {
                     return Task::none();
                 }
-                self.catalog.failed_ids.remove(&project_id);
+                self.catalog.failed_ids.remove(&cat_key);
                 self.send_core(CoreCommand::InstallOnlineModpack {
                     platform,
                     project_id,
@@ -2630,22 +2667,24 @@ impl App {
                 self.catalog.total = total;
             }
             CoreEvent::ContentInstallFinished {
+                instance_id,
                 project_id,
                 success,
                 message,
                 ..
             } => {
-                self.catalog.installing_ids.remove(&project_id);
+                let cat_key = (instance_id, project_id);
+                self.catalog.installing_ids.remove(&cat_key);
                 if success {
-                    self.catalog.failed_ids.remove(&project_id);
-                    self.catalog.installed_session_ids.insert(project_id);
+                    self.catalog.failed_ids.remove(&cat_key);
+                    self.catalog.installed_session_ids.insert(cat_key);
                     self.anim.mood = CharacterMood::Celebration;
                     self.anim.mood_timer = 2.8;
                     if let Some(m) = message {
                         self.push_toast(ToastKind::Success, m);
                     }
                 } else if let Some(err) = message {
-                    self.catalog.failed_ids.insert(project_id, err);
+                    self.catalog.failed_ids.insert(cat_key, err);
                 }
             }
             CoreEvent::CatalogIconReady { url, path } => {
@@ -2725,6 +2764,17 @@ impl App {
                 self.push_toast(
                     ToastKind::Success,
                     format!("Тунель до «{host_name}» готовий: 127.0.0.1:{local_port}"),
+                );
+            }
+            CoreEvent::HostWorldKnock {
+                guest_name,
+                world_name,
+            } => {
+                self.push_toast(
+                    ToastKind::Warn,
+                    format!(
+                        "{guest_name} стукає у світ «{world_name}»! Натисніть Esc → «Відкрити для мережі» (Open to LAN) у Minecraft."
+                    ),
                 );
             }
             CoreEvent::SyncManifestGenerated { mod_count, .. } => {
@@ -2892,20 +2942,29 @@ impl App {
                 ..
             } => {
                 self.installing_opt_pack = false;
-                let msg = if !installed.is_empty() {
-                    format!(
-                        "Оптимізація FPS готова: встановлено {} ({})",
-                        installed.len(),
-                        installed.join(", ")
+                let (toast_kind, msg) = if !installed.is_empty() {
+                    (
+                        ToastKind::Success,
+                        format!(
+                            "Оптимізація FPS готова: встановлено {} ({})",
+                            installed.len(),
+                            installed.join(", ")
+                        ),
                     )
                 } else if already_present > 0 {
-                    "Усі доступні оптимізаційні моди вже встановлені в цій збірці.".to_owned()
+                    (
+                        ToastKind::Success,
+                        "Усі доступні оптимізаційні моди вже встановлені в цій збірці.".to_owned(),
+                    )
                 } else if unavailable > 0 {
-                    "Для цієї версії Minecraft оптимізаційні моди на Modrinth ще недоступні.".to_owned()
+                    (
+                        ToastKind::Warn,
+                        "Для цієї версії Minecraft і лоадера оптимізаційні моди на Modrinth ще недоступні.".to_owned(),
+                    )
                 } else {
-                    "Пакет оптимізації оброблено.".to_owned()
+                    (ToastKind::Info, "Пакет оптимізації оброблено.".to_owned())
                 };
-                self.push_toast(ToastKind::Success, msg);
+                self.push_toast(toast_kind, msg);
             }
             CoreEvent::UpdateAvailable { info } => {
                 self.checking_app_update = false;

@@ -261,6 +261,11 @@ pub trait SocialNetPort: Send + Sync {
         Err(crate::error::CoreError::NotImplemented("join_by_invite_code"))
     }
 
+    /// Декодує код запрошення, реєструє P2P-ключ хоста в хабі та повертає `NodeId` хоста (для Pre-Join Mod Sync).
+    async fn register_invite_host(&self, _invite_code: &str) -> Option<NodeId> {
+        None
+    }
+
     async fn attach_sink(&self, _sink: crate::runtime::EventSink) -> CoreResult<()> {
         Ok(())
     }

@@ -731,14 +731,20 @@ async fn handle_control_stream(
             }
         }
         SocialPacket::TunnelProbe { session_id } => {
-            let session_info: Option<(u16, AccessMode)> = {
+            let session_info: Option<(u16, AccessMode, String)> = {
                 let h = hosted.read().await;
                 let picked = session_id
                     .and_then(|sid| h.get(&sid))
                     .or_else(|| h.values().next());
-                picked.map(|s| (s.lan_port.load(Ordering::Relaxed), s.world.access))
+                picked.map(|s| {
+                    (
+                        s.lan_port.load(Ordering::Relaxed),
+                        s.world.access,
+                        s.world.world_name.clone(),
+                    )
+                })
             };
-            let Some((lan_port, access)) = session_info else {
+            let Some((lan_port, access, world_name)) = session_info else {
                 return write_reply_and_ok(
                     send,
                     SocialPacket::TunnelProbeResp {
@@ -770,12 +776,27 @@ async fn handle_control_stream(
                     ok: true,
                     reason: None,
                 }),
-                Err(_) => Some(SocialPacket::TunnelProbeResp {
-                    ok: false,
-                    reason: Some(format!(
-                        "Світ у Minecraft хоста не слухає порт {lan_port}. Хосту потрібно в грі натиснути Esc → «Відкрити для мережі» (Open to LAN) — порт підхопиться автоматично."
-                    )),
-                }),
+                Err(_) => {
+                    let guest_name = friends
+                        .read()
+                        .await
+                        .iter()
+                        .find(|f| f.node_id == remote_node_id || f.public_key == remote_pub)
+                        .map(|f| f.display_name.clone())
+                        .unwrap_or_else(|| "Гравець".into());
+                    sink.emit(CoreEvent::HostWorldKnock {
+                        guest_name,
+                        world_name,
+                    })
+                    .await;
+                    Some(SocialPacket::TunnelProbeResp {
+                        ok: false,
+                        reason: Some(
+                            "Світ у Minecraft хоста ще не відкритий для мережі. Хосту надіслано сповіщення — потрібно натиснути Esc → «Відкрити для мережі» (Open to LAN), після чого спробуйте ще раз."
+                                .into(),
+                        ),
+                    })
+                }
             }
         }
         SocialPacket::PresencePong { .. }
@@ -850,15 +871,19 @@ async fn handle_quic_manifest(
     q_send: &mut iroh::endpoint::SendStream,
     hosted: Arc<RwLock<HashMap<WorldSessionId, HostedSession>>>,
 ) -> CoreResult<()> {
-    let manifest_path = hosted
+    let target = hosted
         .read()
         .await
         .values()
         .next()
-        .map(|s| s.manifest_path.clone());
-    let Some(path) = manifest_path else {
+        .map(|s| (s.instance_id, s.manifest_path.clone()));
+    let Some((instance_id, path)) = target else {
         return Ok(());
     };
+    // Завжди перегенеровуємо актуальний sync-manifest на льоту (#24), щоб не віддавати порожній/застарілий список модів.
+    if let Some(instances_dir) = path.parent().and_then(|p| p.parent()) {
+        let _ = crate::mod_sync::generate_sync_manifest(instances_dir, instance_id).await;
+    }
     let bytes = tokio::fs::read(&path)
         .await
         .map_err(|e| CoreError::io(&path, e))?;

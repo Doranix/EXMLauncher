@@ -249,16 +249,24 @@ pub async fn remove_managed_java(launcher_java_dir: &Path, java_bin: &Path) -> C
 }
 
 /// Обирає Java під потрібну мажорну версію: спершу точний збіг (пріоритет Managed/Custom),
-/// інакше найменша сумісна версія, не нижча за потрібну.
+/// інакше найменша сумісна версія в безпечному діапазоні (для Java 8 — суворо Java 8, щоб автозавантаження не пропускалось #33).
 pub fn select_for_major(installs: &[JavaInstallation], required: u32) -> Option<&JavaInstallation> {
     installs
         .iter()
         .filter(|j| j.major_version == required)
         .min_by_key(|j| j.source)
         .or_else(|| {
+            if required <= 8 {
+                return None;
+            }
+            let max_compat = match required {
+                9..=16 => 17,
+                17..=20 => 21,
+                _ => u32::MAX,
+            };
             installs
                 .iter()
-                .filter(|j| j.major_version > required)
+                .filter(|j| j.major_version > required && j.major_version <= max_compat)
                 .min_by_key(|j| (j.major_version, j.source))
         })
 }
@@ -724,6 +732,9 @@ mod tests {
         assert_eq!(select_for_major(&list, 21).unwrap().source, JavaSource::Managed);
         assert_eq!(select_for_major(&list, 25).unwrap().major_version, 25);
         assert!(select_for_major(&list, 26).is_none());
+        // Якщо є лише Java 21+, запит Java 8 має повернути None (щоб запустилось автозавантаження Java 8).
+        let modern_only = vec![mk(21, JavaSource::Managed), mk(25, JavaSource::Managed)];
+        assert!(select_for_major(&modern_only, 8).is_none());
     }
 
     #[tokio::test]

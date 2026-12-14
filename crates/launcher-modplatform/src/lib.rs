@@ -1553,8 +1553,19 @@ impl ModPlatformPort for ModPlatformService {
                 already_present += 1;
                 continue;
             }
+            let modrinth_client = ModrinthClient::new(self.http.clone());
             let mut slot_ok = false;
             for (slug, display) in slot.candidates {
+                // Тиха попередня перевірка сумісності (#22): не запускаємо задачу й не спамимо тости, якщо версії немає.
+                let Ok(versions) = modrinth_client
+                    .get_project_versions(slug, mc_version, Some(loader))
+                    .await
+                else {
+                    continue;
+                };
+                if versions.is_empty() {
+                    continue;
+                }
                 if self
                     .install_modrinth_with_deps(instance_id, (*slug).to_owned(), None)
                     .await

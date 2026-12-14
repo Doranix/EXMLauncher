@@ -212,6 +212,7 @@ pub struct SocialNetService {
     identity: Arc<RwLock<Option<LocalIdentity>>>,
     friends: Arc<RwLock<Vec<FriendNode>>>,
     hosted: Arc<RwLock<HashMap<WorldSessionId, HostedSession>>>,
+    detected_lan_ports: Arc<RwLock<HashMap<InstanceId, u16>>>,
     discovery_started: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -233,6 +234,7 @@ impl SocialNetService {
             identity: Arc::new(RwLock::new(None)),
             friends: Arc::new(RwLock::new(Vec::new())),
             hosted: Arc::new(RwLock::new(HashMap::new())),
+            detected_lan_ports: Arc::new(RwLock::new(HashMap::new())),
             discovery_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
@@ -491,10 +493,18 @@ impl SocialNetPort for SocialNetService {
     ) -> CoreResult<OpenWorld> {
         let ident = self.ensure_loaded().await?;
         let _ = self.ensure_p2p().await;
+        // Якщо Minecraft уже відкрив LAN до натискання «Опублікувати світ» — підхоплюємо кешований порт (#27).
+        let effective_port = self
+            .detected_lan_ports
+            .read()
+            .await
+            .get(&instance_id)
+            .copied()
+            .unwrap_or(lan_port);
         let session = start_host_tunnel(
             &self.hub.paths.instances_dir(),
             instance_id,
-            lan_port,
+            effective_port,
             access,
             &ident,
         )
@@ -602,6 +612,7 @@ impl SocialNetPort for SocialNetService {
     }
 
     async fn update_host_lan_port(&self, instance_id: InstanceId, port: u16) -> CoreResult<()> {
+        self.detected_lan_ports.write().await.insert(instance_id, port);
         let sessions = self.hosted.read().await;
         for session in sessions.values() {
             if session.instance_id == instance_id || sessions.len() == 1 {
@@ -616,6 +627,23 @@ impl SocialNetPort for SocialNetService {
             }
         }
         Ok(())
+    }
+
+    async fn register_invite_host(&self, invite_code: &str) -> Option<NodeId> {
+        let token = InviteToken::decode(invite_code).ok()?;
+        if let Some(pk) = token.iroh_key_bytes() {
+            self.hub
+                .peer_pubkeys
+                .write()
+                .await
+                .insert(token.node_id.clone(), pk);
+        }
+        self.hub
+            .peer_endpoints
+            .write()
+            .await
+            .insert(token.node_id.clone(), token.endpoint);
+        Some(token.node_id)
     }
 
     async fn get_identity_and_friends(&self) -> CoreResult<(FriendCode, Vec<FriendNode>)> {

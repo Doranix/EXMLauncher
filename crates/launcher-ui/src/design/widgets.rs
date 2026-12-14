@@ -235,6 +235,9 @@ impl<Message> canvas::Program<Message> for LiveWallpaperCanvas {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         let w = bounds.width;
         let h = bounds.height;
+        if !w.is_finite() || !h.is_finite() || w < 2.0 || h < 2.0 {
+            return vec![frame.into_geometry()];
+        }
         let boost = self.launch_boost.clamp(0.0, 1.0);
         let t = self.time * (1.0 + boost * 0.55);
         let p = self.palette;

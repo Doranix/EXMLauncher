@@ -34,17 +34,19 @@ pub fn view_settings(app: &App, p: ThemePalette) -> Element<'_, Message> {
         ]
         .spacing(3),
         space::horizontal(),
-        button(
+        container(
             row![
-                icon(Icon::Check, 14.0, p.text_inverse),
-                text("Зберегти").font(fonts::UI_SEMIBOLD).size(13),
+                icon(Icon::Check, 13.0, p.success),
+                text("Зберігається автоматично")
+                    .font(fonts::UI_SEMIBOLD)
+                    .size(12)
+                    .color(p.success),
             ]
-            .spacing(7)
+            .spacing(6)
             .align_y(Alignment::Center),
         )
-        .padding([9, 18])
-        .style(theme::primary_button_style(p))
-        .on_press(Message::SaveGlobalSettings),
+        .padding([7, 13])
+        .style(theme::pill_badge_style(p.success)),
     ]
     .align_y(Alignment::Center);
 
@@ -633,29 +635,29 @@ pub fn view_settings(app: &App, p: ThemePalette) -> Element<'_, Message> {
             ]
             .spacing(8)
             .align_y(Alignment::Center),
-            row![
-                text("Завантажити версію:")
-                    .size(12)
-                    .color(p.text_secondary),
-                scrollable(adoptium_row)
-                    .width(Length::Fill)
-                    .direction(scrollable::Direction::Horizontal(
-                        scrollable::Scrollbar::new().width(0).scroller_width(0),
-                    )),
-                button(
-                    text(if draft.show_all_java_releases {
-                        "Показати лише LTS"
-                    } else {
-                        "Усі версії"
-                    })
-                    .size(11.5),
-                )
-                .padding([5, 10])
-                .style(theme::pill_button_style(p, draft.show_all_java_releases))
-                .on_press(Message::ToggleShowAllJavaReleases),
+            column![
+                row![
+                    text("Завантажити версію:")
+                        .size(12)
+                        .color(p.text_secondary),
+                    space::horizontal(),
+                    button(
+                        text(if draft.show_all_java_releases {
+                            "Показати лише LTS"
+                        } else {
+                            "Усі версії"
+                        })
+                        .size(11.5),
+                    )
+                    .padding([5, 10])
+                    .style(theme::pill_button_style(p, draft.show_all_java_releases))
+                    .on_press(Message::ToggleShowAllJavaReleases),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                adoptium_row.wrap(),
             ]
-            .spacing(10)
-            .align_y(Alignment::Center),
+            .spacing(8),
             hairline(p),
             java_list,
         ]

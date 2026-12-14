@@ -877,31 +877,7 @@ async fn dispatch_command(cmd: CoreCommand, ctx: RuntimeContext) -> CoreResult<(
             invite_code,
             instance_id,
         } => {
-            let port = ctx
-                .services
-                .social_net
-                .as_ref()
-                .ok_or(CoreError::ServiceUnavailable("social_net"))?;
-            let (local_port, host_name) = port.join_by_invite_code(invite_code).await?;
-            ctx.sink
-                .emit(CoreEvent::TunnelReady {
-                    local_port,
-                    host_name,
-                })
-                .await;
-            if let Some(inst_id) = instance_id {
-                Box::pin(launch_instance(
-                    &ctx,
-                    inst_id,
-                    None,
-                    Some(crate::contract::QuickPlay::Multiplayer {
-                        host: "127.0.0.1".into(),
-                        port: local_port,
-                    }),
-                ))
-                .await?;
-            }
-            Ok(())
+            Box::pin(run_join_by_invite(&ctx, invite_code, instance_id)).await
         }
         CoreCommand::GenerateSyncManifest { instance_id } => {
             let port = ctx
@@ -1051,36 +1027,6 @@ async fn dispatch_command(cmd: CoreCommand, ctx: RuntimeContext) -> CoreResult<(
         }
         CoreCommand::RefreshWardrobe => {
             let mgr = crate::skins::WardrobeManager::new(ctx.paths.clone());
-            if let Ok(Some((skin_id, cape_id))) = mgr.ensure_signature_hd_wardrobe().await {
-                let wardrobe_now = mgr.load().await.unwrap_or_default();
-                let accounts = ctx.auth.list_accounts().await.unwrap_or_default();
-                if let Some(target) = accounts
-                    .iter()
-                    .find(|a| a.is_default)
-                    .or_else(|| accounts.first())
-                {
-                    let has_v1_preset = target.skin_id.as_deref().is_some_and(|sid| {
-                        wardrobe_now
-                            .skins
-                            .iter()
-                            .any(|s| s.id == sid && s.source_label == "EXM Studio HD")
-                    });
-                    if target.skin_id.is_none() || has_v1_preset {
-                        let _ = Box::pin(apply_account_skin(
-                            &ctx,
-                            target.id,
-                            Some(skin_id),
-                            Some(crate::model::SkinModel::Classic),
-                        ))
-                        .await;
-                        let _ = ctx
-                            .auth
-                            .update_account_cosmetics(target.id, None, None, Some(Some(cape_id)), None)
-                            .await;
-                        let _ = emit_accounts(&ctx).await;
-                    }
-                }
-            }
             let wardrobe = mgr.load().await?;
             ctx.sink.emit(CoreEvent::WardrobeLoaded { wardrobe }).await;
             Ok(())
@@ -1666,33 +1612,73 @@ async fn run_join_friend_world(
         .as_ref()
         .ok_or(CoreError::ServiceUnavailable("social_net"))?;
 
-    // Pre-Join Mod Sync Gate (#17): не пускаємо у світ друга без перевірки збігу модів!
+    // Pre-Join Mod Sync Gate (#17, #24): завжди звіряємо актуальний живий sync-manifest хоста перед запуском гри!
     if let Some(inst_id) = instance_id
-        && let Some(world) = port.get_friend_world(friend.clone(), session_id).await
-        && let Some(ref host_sha) = world.sync_manifest_sha256
         && let Some(mod_sync) = ctx.services.mod_sync.as_ref()
     {
-        let local_sha = mod_sync
-            .generate_manifest(inst_id)
-            .await
-            .map(|(_, sha)| sha)
-            .ok();
-        if local_sha.as_deref() != Some(host_sha.as_str()) {
-            let plan = mod_sync
-                .compute_diff(inst_id, friend.clone(), None)
-                .await?;
-            if !plan.entries.is_empty() {
-                ctx.sink
-                    .emit(CoreEvent::SyncPlanReady {
-                        plan: Box::new(plan),
-                    })
-                    .await;
-                return Ok(());
-            }
+        let plan = mod_sync
+            .compute_diff(inst_id, friend.clone(), None)
+            .await?;
+        if !plan.entries.is_empty() {
+            ctx.sink
+                .emit(CoreEvent::SyncPlanReady {
+                    plan: Box::new(plan),
+                })
+                .await;
+            return Ok(());
         }
     }
 
     let (local_port, host_name) = port.join_friend_world_tunnel(friend, session_id).await?;
+    ctx.sink
+        .emit(CoreEvent::TunnelReady {
+            local_port,
+            host_name,
+        })
+        .await;
+    if let Some(inst_id) = instance_id {
+        Box::pin(launch_instance(
+            ctx,
+            inst_id,
+            None,
+            Some(crate::contract::QuickPlay::Multiplayer {
+                host: "127.0.0.1".into(),
+                port: local_port,
+            }),
+        ))
+        .await?;
+    }
+    Ok(())
+}
+
+async fn run_join_by_invite(
+    ctx: &RuntimeContext,
+    invite_code: String,
+    instance_id: Option<InstanceId>,
+) -> CoreResult<()> {
+    let port = ctx
+        .services
+        .social_net
+        .as_ref()
+        .ok_or(CoreError::ServiceUnavailable("social_net"))?;
+
+    // Pre-Join Mod Sync Gate для входу за кодом запрошення (#24).
+    if let Some(inst_id) = instance_id
+        && let Some(host_node) = port.register_invite_host(&invite_code).await
+        && let Some(mod_sync) = ctx.services.mod_sync.as_ref()
+    {
+        let plan = mod_sync.compute_diff(inst_id, host_node, None).await?;
+        if !plan.entries.is_empty() {
+            ctx.sink
+                .emit(CoreEvent::SyncPlanReady {
+                    plan: Box::new(plan),
+                })
+                .await;
+            return Ok(());
+        }
+    }
+
+    let (local_port, host_name) = port.join_by_invite_code(invite_code).await?;
     ctx.sink
         .emit(CoreEvent::TunnelReady {
             local_port,

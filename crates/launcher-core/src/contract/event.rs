@@ -141,6 +141,11 @@ pub enum CoreEvent {
         local_port: u16,
         host_name: String,
     },
+    /// Гість стукає у світ хоста (EXMLauncher Handshake #27), але LAN ще не відкрито.
+    HostWorldKnock {
+        guest_name: String,
+        world_name: String,
+    },
     SyncManifestGenerated {
         instance_id: InstanceId,
         mod_count: usize,

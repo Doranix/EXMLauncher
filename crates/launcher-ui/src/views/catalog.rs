@@ -330,9 +330,13 @@ pub fn view_catalog(app: &App, p: ThemePalette) -> Element<'_, Message> {
                     })
                 });
 
-            let is_installing = cat.installing_ids.contains(&hit.project_id);
-            let is_session_installed = cat.installed_session_ids.contains(&hit.project_id);
-            let failed_msg = cat.failed_ids.get(&hit.project_id);
+            let cat_key = (
+                if is_modpack_mode { None } else { cat.target_instance },
+                hit.project_id.clone(),
+            );
+            let is_installing = cat.installing_ids.contains(&cat_key);
+            let is_session_installed = cat.installed_session_ids.contains(&cat_key);
+            let failed_msg = cat.failed_ids.get(&cat_key);
 
             // 2. Якщо в інстансі немає — чи є вже в локальній мод-базі store/mods/?
             let stored_match = if !is_modpack_mode

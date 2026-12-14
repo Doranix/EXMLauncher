@@ -99,9 +99,12 @@ pub fn view_friends(app: &App, p: ThemePalette) -> Element<'_, Message> {
                         text(invite)
                             .font(fonts::MONO)
                             .size(11.5)
+                            .wrapping(text::Wrapping::WordOrGlyph)
+                            .width(Length::Fill)
                             .color(p.accent_solid),
                     )
                     .width(Length::Fill)
+                    .clip(true)
                     .padding([8, 12])
                     .style(theme::console_box_style(p)),
                     button(

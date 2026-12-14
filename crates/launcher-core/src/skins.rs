@@ -1551,7 +1551,25 @@ async fn fetch_raw_profile(http: &reqwest::Client, url: &str) -> Option<String> 
     if text.trim().is_empty() || !text.contains("textures") {
         return None;
     }
-    Some(text)
+    // Перепідписуємо property `textures` нашим локальним RSA-ключем (#30),
+    // щоб authlib-injector / Minecraft 1.21+ приймали проксійовані профілі Mojang і Ely.by!
+    Some(resign_profile_textures(&text).unwrap_or(text))
+}
+
+fn resign_profile_textures(raw_json: &str) -> Option<String> {
+    let mut val: serde_json::Value = serde_json::from_str(raw_json).ok()?;
+    let props = val.get_mut("properties")?.as_array_mut()?;
+    for prop in props.iter_mut() {
+        if prop.get("name").and_then(|v| v.as_str()) == Some("textures")
+            && let Some(encoded) = prop.get("value").and_then(|v| v.as_str())
+        {
+            let sig = yggdrasil_rsa_sha1_sign(encoded.as_bytes());
+            if let Some(obj) = prop.as_object_mut() {
+                obj.insert("signature".into(), serde_json::Value::String(sig));
+            }
+        }
+    }
+    serde_json::to_string(&val).ok()
 }
 
 async fn proxy_external_profile_by_name(
@@ -1561,16 +1579,16 @@ async fn proxy_external_profile_by_name(
 ) -> Option<String> {
     // 1. Mojang
     if let Some(hit) = lookup_mojang_skin_by_name(http, name).await {
-        return Some(build_unsigned_profile_json(target_uuid, name, &hit.texture_url, hit.model));
+        return Some(build_signed_profile_json(target_uuid, name, &hit.texture_url, hit.model));
     }
     // 2. Ely.by
     if let Some(hit) = lookup_ely_skin_by_name(http, name).await {
-        return Some(build_unsigned_profile_json(target_uuid, name, &hit.texture_url, hit.model));
+        return Some(build_signed_profile_json(target_uuid, name, &hit.texture_url, hit.model));
     }
     None
 }
 
-fn build_unsigned_profile_json(
+fn build_signed_profile_json(
     uuid_nodash: &str,
     name: &str,
     skin_url: &str,
@@ -1590,10 +1608,15 @@ fn build_unsigned_profile_json(
         }
     });
     let encoded = B64.encode(payload.to_string().as_bytes());
+    let signature = yggdrasil_rsa_sha1_sign(encoded.as_bytes());
     serde_json::json!({
         "id": uuid_nodash,
         "name": name,
-        "properties": [{ "name": "textures", "value": encoded }]
+        "properties": [{
+            "name": "textures",
+            "value": encoded,
+            "signature": signature
+        }]
     })
     .to_string()
 }
