@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 
 use base64::Engine;
@@ -43,13 +44,25 @@ struct LanBeacon {
 
 /// Активна хост-сесія відкритого світу.
 pub struct HostedSession {
+    pub instance_id: InstanceId,
     pub world: OpenWorld,
     pub invite_code: String,
     pub tunnel_port: u16,
-    pub lan_port: u16,
+    /// Реальний локальний порт Minecraft (оновлюється атомарно при виявленні «Open to LAN», #16).
+    pub lan_port: Arc<AtomicU16>,
     pub manifest_path: PathBuf,
     pub game_dir: PathBuf,
     pub cancel: CancellationToken,
+}
+
+/// Підключення до локального порту Minecraft із підтримкою dual-stack loopback (`127.0.0.1` + `::1`, #16/#19).
+pub async fn connect_local_game(lan_port: u16) -> CoreResult<TcpStream> {
+    if let Ok(s) = TcpStream::connect(("127.0.0.1", lan_port)).await {
+        return Ok(s);
+    }
+    TcpStream::connect(("::1", lan_port))
+        .await
+        .map_err(|e| CoreError::TunnelFailed(format!("локальний порт гри {lan_port}: {e}")))
 }
 
 /// Запускає мультиплексор тунелю хоста:
@@ -114,6 +127,8 @@ pub async fn start_host_tunnel(
     let cancel_bg = cancel.clone();
     let manifest_bg = manifest_path.clone();
     let game_dir_bg = game_dir.clone();
+    let lan_port_arc = Arc::new(AtomicU16::new(lan_port));
+    let lan_port_bg = Arc::clone(&lan_port_arc);
 
     tokio::spawn(async move {
         loop {
@@ -123,8 +138,9 @@ pub async fn start_host_tunnel(
                     let Ok((stream, _addr)) = res else { break; };
                     let mp = manifest_bg.clone();
                     let gd = game_dir_bg.clone();
+                    let lp = lan_port_bg.load(Ordering::Relaxed);
                     tokio::spawn(async move {
-                        let _ = handle_tunnel_peer(stream, lan_port, &mp, &gd).await;
+                        let _ = handle_tunnel_peer(stream, lp, &mp, &gd).await;
                     });
                 }
             }
@@ -132,10 +148,11 @@ pub async fn start_host_tunnel(
     });
 
     Ok(HostedSession {
+        instance_id,
         world,
         invite_code,
         tunnel_port,
-        lan_port,
+        lan_port: lan_port_arc,
         manifest_path,
         game_dir,
         cancel,
@@ -154,11 +171,9 @@ async fn handle_tunnel_peer(
         .map_err(|e| CoreError::TunnelFailed(e.to_string()))?;
 
     match tag[0] {
-        // 0x01: Ігровий тунель → 127.0.0.1:<lan_port>
+        // 0x01: Ігровий тунель → локальний порт гри (IPv4 + IPv6 loopback)
         0x01 => {
-            let mut local = TcpStream::connect(("127.0.0.1", lan_port))
-                .await
-                .map_err(|e| CoreError::TunnelFailed(format!("LAN-порт {lan_port}: {e}")))?;
+            let mut local = connect_local_game(lan_port).await?;
             let _ = tokio::io::copy_bidirectional(&mut peer, &mut local).await;
             Ok(())
         }

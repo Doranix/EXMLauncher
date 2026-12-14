@@ -76,6 +76,9 @@ pub struct GlobalConfig {
     /// Увімкнути живі анімовані частинки поверх фону теми.
     #[serde(default = "default_true")]
     pub animated_wallpaper: bool,
+    /// Закріпити ліву навігаційну панель у розширеному острівковому вигляді (#21).
+    #[serde(default)]
+    pub rail_pinned: bool,
     #[serde(default = "default_true")]
     pub interceptor_enabled: bool,
     #[serde(default)]
@@ -178,6 +181,7 @@ impl Default for GlobalConfig {
             theme: default_theme(),
             background_style: default_bg_style(),
             animated_wallpaper: true,
+            rail_pinned: false,
             interceptor_enabled: true,
             watched_dirs: Vec::new(),
             custom_java_paths: Vec::new(),

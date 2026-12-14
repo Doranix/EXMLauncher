@@ -68,6 +68,7 @@ pub struct App {
     pub anim_time: f32,
     pub anim: UiAnimState,
     pub rail_hovered: bool,
+    pub rail_pinned: bool,
     pub core: Option<CoreHandle>,
     pub core_version: String,
     pub data_dir: Option<PathBuf>,
@@ -203,6 +204,7 @@ impl App {
             anim_time: 0.0,
             anim: UiAnimState::default(),
             rail_hovered: false,
+            rail_pinned: false,
             core: None,
             core_version: env!("CARGO_PKG_VERSION").to_owned(),
             data_dir: None,
@@ -292,12 +294,16 @@ impl App {
         // вікно не у фокусі або увімкнено «Режим слабкого ПК».
         let allow_anim =
             !self.global_config.low_spec_mode && self.window_focused && !any_game_running;
+        let has_fresh_toast = self
+            .toasts
+            .iter()
+            .any(|t| t.created_at.elapsed() < Duration::from_millis(360));
         let has_live_motion = self.animated_wallpaper
-            || self.anim.section_enter_t < 0.995
+            || self.anim.any_spring_moving()
             || self.anim.launch_ritual_active
-            || self.anim.launch_ritual_t > 0.01
             || !self.active_tasks.is_empty()
             || !self.catalog.installing_ids.is_empty()
+            || has_fresh_toast
             || (self.section == Section::Accounts && self.wardrobe_ui.animate);
         if allow_anim && has_live_motion {
             subs.push(iced::time::every(Duration::from_millis(33)).map(|_| Message::TickWallpaper));
@@ -586,8 +592,10 @@ impl App {
         match message {
             // ───────────── Навігація і тема ─────────────
             Message::SelectSection(sec) => {
-                if self.section != sec && !self.global_config.low_spec_mode {
-                    self.anim.section_enter_t = 0.0;
+                if self.section != sec {
+                    self.anim
+                        .section_spring
+                        .kick(0.0, 1.0, self.global_config.low_spec_mode);
                 }
                 self.section = sec;
                 match sec {
@@ -634,7 +642,18 @@ impl App {
                 Task::none()
             }
             Message::RailHovered(hovered) => {
-                self.rail_hovered = hovered;
+                if !self.rail_pinned {
+                    self.rail_hovered = hovered;
+                }
+                Task::none()
+            }
+            Message::ToggleRailPinned => {
+                self.rail_pinned = !self.rail_pinned;
+                self.rail_hovered = false;
+                self.global_config.rail_pinned = self.rail_pinned;
+                self.send_core(CoreCommand::UpdateGlobalConfig {
+                    config: Box::new(self.global_config.clone()),
+                });
                 Task::none()
             }
             Message::GlobalSearchChanged(q) => {
@@ -658,20 +677,15 @@ impl App {
             Message::TickWallpaper => {
                 let prev = self.anim_time;
                 self.anim_time = self.anim_start.elapsed().as_secs_f32();
-                let dt = (self.anim_time - prev).clamp(0.001, 0.1);
+                let dt = (self.anim_time - prev).clamp(0.001, 0.05);
+                let instant = self.global_config.low_spec_mode;
 
-                // Плавний перехід при зміні розділу (ease-out glide, #4)
-                if self.anim.section_enter_t < 1.0 {
-                    self.anim.section_enter_t = (self.anim.section_enter_t + dt * 5.2).min(1.0);
-                }
-
-                // Плавна еволюція «Ритуалу запуску» (#9)
+                // Фізичні пружини переходів розділів, модалок та «Ритуалу запуску» (#15)
+                self.anim.section_spring.step(dt);
+                self.anim.modal_spring.step(dt);
                 let ritual_target = if self.anim.launch_ritual_active { 1.0 } else { 0.0 };
-                self.anim.launch_ritual_t +=
-                    (ritual_target - self.anim.launch_ritual_t) * (dt * 4.5).min(1.0);
-                if !self.anim.launch_ritual_active && self.anim.launch_ritual_t < 0.005 {
-                    self.anim.launch_ritual_t = 0.0;
-                }
+                self.anim.launch_ritual_spring.set_target(ritual_target, instant);
+                self.anim.launch_ritual_spring.step(dt);
 
                 // Плавне згладжування прогрес-барів активних задач (#4)
                 for task in &mut self.active_tasks {
@@ -823,6 +837,9 @@ impl App {
                     .find(|i| i.id == id)
                     .map(|i| i.name.clone())
                     .unwrap_or_else(|| "Інстанс".into());
+                self.anim
+                    .modal_spring
+                    .kick(0.0, 1.0, self.global_config.low_spec_mode);
                 self.confirm_delete = Some((id, name));
                 Task::none()
             }
@@ -938,6 +955,9 @@ impl App {
                 }
                 let form = CreateInstanceForm::new(self.latest_release.as_deref());
                 let (l, mc) = (form.loader, form.minecraft_version.clone());
+                self.anim
+                    .modal_spring
+                    .kick(0.0, 1.0, self.global_config.low_spec_mode);
                 self.create_modal = Some(form);
                 self.request_loader_versions(l, &mc);
                 Task::none()
@@ -947,6 +967,7 @@ impl App {
                     self.confirm_delete = None;
                 } else if self.social.sync_plan_modal.is_some() {
                     self.social.sync_plan_modal = None;
+                    self.social.pending_join_after_sync = None;
                 } else if self.create_modal.is_some() {
                     self.create_modal = None;
                 } else if let Some(m) = self.intercepted_modal.take() {
@@ -1552,11 +1573,26 @@ impl App {
                 Task::none()
             }
             Message::JoinFriendWorld(friend, session_id) => {
+                let target_inst = self
+                    .selected_instance
+                    .or_else(|| self.instances.first().map(|i| i.id));
+                let Some(inst_id) = target_inst else {
+                    self.push_toast(
+                        ToastKind::Warn,
+                        "Спочатку створіть або оберіть збірку, щоб увійти у світ друга.",
+                    );
+                    return Task::none();
+                };
+                self.social.pending_join_after_sync = Some((friend.clone(), session_id, inst_id));
                 self.send_core(CoreCommand::JoinFriendWorld {
                     friend,
                     session_id,
-                    instance_id: self.selected_instance,
+                    instance_id: Some(inst_id),
                 });
+                self.push_toast(
+                    ToastKind::Info,
+                    "Перевірка модів та підключення через глобальний P2P…",
+                );
                 Task::none()
             }
             Message::ExecuteModSync(plan_id) => {
@@ -1572,6 +1608,7 @@ impl App {
             }
             Message::CloseSyncModal => {
                 self.social.sync_plan_modal = None;
+                self.social.pending_join_after_sync = None;
                 Task::none()
             }
 
@@ -2070,6 +2107,9 @@ impl App {
                     .find(|i| i.id == id)
                     .map(|i| i.name.clone())
                     .unwrap_or_else(|| "Інстанс".into());
+                self.anim
+                    .modal_spring
+                    .kick(0.0, 1.0, self.global_config.low_spec_mode);
                 self.duplicate_modal = Some(DuplicateModalState {
                     source_id: id,
                     new_name: format!("{name} (копія)"),
@@ -2398,6 +2438,7 @@ impl App {
                 }
                 let prev_show_all = self.settings_draft.show_all_java_releases;
                 self.animated_wallpaper = config.animated_wallpaper;
+                self.rail_pinned = config.rail_pinned;
                 self.settings_draft = SettingsDraft::from_config(&config);
                 self.settings_draft.show_all_java_releases = prev_show_all;
                 self.global_config = *config;
@@ -2532,6 +2573,16 @@ impl App {
                     buf.drain(0..drop_n);
                 }
             }
+            CoreEvent::LanPortDetected { port, .. } => {
+                self.social.detected_lan_port = Some(port);
+                self.social.host_lan_port = port.to_string();
+                let msg = if self.social.active_session_id.is_some() {
+                    format!("Виявлено порт гри ({port}) — глобальний P2P-тунель автоматично оновлено!")
+                } else {
+                    format!("Виявлено порт відкритого світу Minecraft: {port} — можна відкривати друзям у вкладці «Друзі».")
+                };
+                self.push_toast(ToastKind::Success, msg);
+            }
             CoreEvent::LogsUploaded { url, .. } => {
                 self.last_mclogs_url = Some(url.clone());
                 self.push_toast(ToastKind::Success, format!("Логи на mclo.gs: {url}"));
@@ -2612,6 +2663,9 @@ impl App {
                 artifact,
                 suggested_instances,
             } => {
+                self.anim
+                    .modal_spring
+                    .kick(0.0, 1.0, self.global_config.low_spec_mode);
                 let first_inst = suggested_instances.first().map(|s| s.instance_id);
                 self.intercepted_modal = Some(InterceptedModalState {
                     artifact: *artifact,
@@ -2709,11 +2763,33 @@ impl App {
                 }
             }
             CoreEvent::SyncPlanReady { plan } => {
+                self.anim
+                    .modal_spring
+                    .kick(0.0, 1.0, self.global_config.low_spec_mode);
+                if self.social.pending_join_after_sync.is_some() {
+                    self.push_toast(
+                        ToastKind::Warn,
+                        "Моди відрізняються від світу друга — підтвердіть синхронізацію перед входом!",
+                    );
+                }
                 self.social.sync_plan_modal = Some(*plan);
             }
             CoreEvent::SyncCompleted { instance_id } => {
                 self.push_toast(ToastKind::Success, "Моди синхронізовано!");
                 self.send_core(CoreCommand::GetInstanceDetail { id: instance_id });
+                if let Some((friend, session_id, inst_id)) =
+                    self.social.pending_join_after_sync.take()
+                {
+                    self.send_core(CoreCommand::JoinFriendWorld {
+                        friend,
+                        session_id,
+                        instance_id: Some(inst_id),
+                    });
+                    self.push_toast(
+                        ToastKind::Info,
+                        "Моди готові — підключення до світу друга…",
+                    );
+                }
             }
             CoreEvent::ServersListed { servers } => {
                 if self.servers_ui.selected_server.is_none() {
@@ -2890,6 +2966,7 @@ impl App {
                 self.checking_app_update = false;
                 self.installing_app_update = false;
                 self.anim.launch_ritual_active = false;
+                self.social.pending_join_after_sync = None;
                 let msg = match recoverable_hint {
                     Some(h) => format!("{message} · {h}"),
                     None => message,
@@ -2909,23 +2986,37 @@ impl App {
         let p = ThemePalette::for_kind(self.theme_kind);
 
         let titlebar = self.view_titlebar(p);
-        let rail_slot: Element<'_, Message> = if self.rail_hovered {
+        let rail_island_pad = Padding {
+            top: 8.0,
+            right: 0.0,
+            bottom: 12.0,
+            left: 10.0,
+        };
+        let rail_slot: Element<'_, Message> = if self.rail_pinned {
+            container(self.view_hybrid_rail(p, true))
+                .padding(rail_island_pad)
+                .height(Length::Fill)
+                .into()
+        } else if self.rail_hovered {
             container(space::horizontal())
-                .width(RAIL_WIDTH)
+                .width(RAIL_WIDTH + 10.0)
                 .height(Length::Fill)
                 .into()
         } else {
-            mouse_area(self.view_hybrid_rail(p, false))
-                .on_enter(Message::RailHovered(true))
-                .into()
+            container(
+                mouse_area(self.view_hybrid_rail(p, false))
+                    .on_enter(Message::RailHovered(true)),
+            )
+            .padding(rail_island_pad)
+            .height(Length::Fill)
+            .into()
         };
         let top_bar = self.view_clean_topbar(p);
         let main_content = self.view_active_section(p);
         let enter_offset = if self.global_config.low_spec_mode {
             0.0
         } else {
-            let inv = (1.0 - self.anim.section_enter_t).clamp(0.0, 1.0);
-            inv * inv * inv * 14.0
+            ((1.0 - self.anim.section_spring.value).max(0.0) * 16.0).min(24.0)
         };
         let animated_section = container(main_content)
             .padding(Padding {
@@ -2943,7 +3034,7 @@ impl App {
                 top: 10.0,
                 right: 20.0,
                 bottom: 16.0,
-                left: 20.0,
+                left: 18.0,
             })
             .width(Length::Fill)
             .height(Length::Fill);
@@ -2959,7 +3050,7 @@ impl App {
         let launch_boost = if self.global_config.low_spec_mode {
             0.0
         } else {
-            self.anim.launch_ritual_t
+            self.anim.launch_ritual_spring.value.clamp(0.0, 1.0)
         };
 
         // Цілісний фон (кешований арт-фон теми або безшовний градієнт + живі частинки + ритуал запуску)
@@ -2976,17 +3067,17 @@ impl App {
             shell
         ];
 
-        // Оверлейне розширення лівої панелі при наведенні (без зсуву контенту, як у Horizon)
-        if self.rail_hovered {
+        // Оверлейне розширення лівої панелі при наведенні (коли не закріплена)
+        if !self.rail_pinned && self.rail_hovered {
             let expanded = mouse_area(self.view_hybrid_rail(p, true))
                 .on_exit(Message::RailHovered(false));
             layers = layers.push(
                 container(expanded)
                     .padding(Padding {
-                        top: TITLEBAR_HEIGHT,
+                        top: TITLEBAR_HEIGHT + 8.0,
                         right: 0.0,
-                        bottom: 0.0,
-                        left: 0.0,
+                        bottom: 12.0,
+                        left: 10.0,
                     })
                     .width(Length::Fill)
                     .height(Length::Fill),
@@ -2994,7 +3085,11 @@ impl App {
         }
 
         if !self.toasts.is_empty() {
-            layers = layers.push(views::modals::view_toasts(p, &self.toasts));
+            layers = layers.push(views::modals::view_toasts(
+                p,
+                &self.toasts,
+                !self.global_config.low_spec_mode,
+            ));
         }
 
         if self.file_drag_hovering {
@@ -3026,16 +3121,36 @@ impl App {
             );
         }
 
-        if let Some(form) = &self.create_modal {
-            layers = layers.push(views::modals::view_create_modal(self, p, form));
+        let active_modal: Option<Element<'_, Message>> = if let Some(form) = &self.create_modal {
+            Some(views::modals::view_create_modal(self, p, form))
         } else if let Some(modal) = &self.intercepted_modal {
-            layers = layers.push(views::modals::view_interceptor_modal(p, modal));
+            Some(views::modals::view_interceptor_modal(p, modal))
         } else if let Some(dup) = &self.duplicate_modal {
-            layers = layers.push(views::modals::view_duplicate_modal(p, dup));
+            Some(views::modals::view_duplicate_modal(p, dup))
         } else if let Some(plan) = &self.social.sync_plan_modal {
-            layers = layers.push(views::modals::view_mod_sync_modal(p, plan));
+            Some(views::modals::view_mod_sync_modal(p, plan))
         } else if let Some((id, name)) = &self.confirm_delete {
-            layers = layers.push(views::modals::view_confirm_delete_modal(p, *id, name));
+            Some(views::modals::view_confirm_delete_modal(p, *id, name))
+        } else {
+            None
+        };
+        if let Some(modal_el) = active_modal {
+            let modal_rise = if self.global_config.low_spec_mode {
+                0.0
+            } else {
+                ((1.0 - self.anim.modal_spring.value).max(0.0) * 24.0).min(32.0)
+            };
+            layers = layers.push(
+                container(modal_el)
+                    .padding(Padding {
+                        top: modal_rise,
+                        right: 0.0,
+                        bottom: 0.0,
+                        left: 0.0,
+                    })
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            );
         }
 
         layers.into()
@@ -3413,8 +3528,78 @@ impl App {
             .into()
         };
 
+        let pin_btn: Element<'_, Message> = if expanded {
+            button(
+                container(
+                    row![
+                        container(icon(
+                            Icon::Layers,
+                            15.5,
+                            if self.rail_pinned {
+                                p.accent_solid
+                            } else {
+                                p.text_secondary
+                            },
+                        ))
+                        .width(24)
+                        .height(24)
+                        .center_x(24)
+                        .center_y(24),
+                        text(if self.rail_pinned {
+                            "Відкріпити панель"
+                        } else {
+                            "Закріпити панель"
+                        })
+                        .font(if self.rail_pinned {
+                            fonts::UI_SEMIBOLD
+                        } else {
+                            fonts::UI_REGULAR
+                        })
+                        .size(12.0)
+                        .wrapping(text::Wrapping::None)
+                        .color(if self.rail_pinned {
+                            p.accent_solid
+                        } else {
+                            p.text_secondary
+                        }),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_y(iced::alignment::Vertical::Center),
+            )
+            .width(Length::Fill)
+            .height(34)
+            .padding([0, 10])
+            .style(theme::rail_nav_button_style(p, self.rail_pinned))
+            .on_press(Message::ToggleRailPinned)
+            .into()
+        } else {
+            button(
+                container(icon(
+                    Icon::Layers,
+                    15.5,
+                    if self.rail_pinned {
+                        p.accent_solid
+                    } else {
+                        p.text_secondary
+                    },
+                ))
+                .center_x(Length::Fill)
+                .center_y(Length::Fill),
+            )
+            .width(38)
+            .height(34)
+            .style(theme::ghost_button_style(p))
+            .on_press(Message::ToggleRailPinned)
+            .into()
+        };
+
         let bottom_tools = column![
             hairline(p),
+            pin_btn,
             theme_btn,
             settings_btn,
             text(if expanded {
@@ -3453,12 +3638,20 @@ impl App {
         .height(Length::Fill);
 
         if expanded {
-            container(rail_content)
-                .width(220.0)
-                .height(Length::Fill)
-                .clip(true)
-                .style(theme::rail_overlay_style(p))
-                .into()
+            let style = if self.rail_pinned {
+                container(rail_content)
+                    .width(216.0)
+                    .height(Length::Fill)
+                    .clip(true)
+                    .style(theme::rail_island_pinned_style(p))
+            } else {
+                container(rail_content)
+                    .width(220.0)
+                    .height(Length::Fill)
+                    .clip(true)
+                    .style(theme::rail_overlay_style(p))
+            };
+            style.into()
         } else {
             container(rail_content)
                 .width(RAIL_WIDTH)

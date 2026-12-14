@@ -1665,6 +1665,33 @@ async fn run_join_friend_world(
         .social_net
         .as_ref()
         .ok_or(CoreError::ServiceUnavailable("social_net"))?;
+
+    // Pre-Join Mod Sync Gate (#17): не пускаємо у світ друга без перевірки збігу модів!
+    if let Some(inst_id) = instance_id
+        && let Some(world) = port.get_friend_world(friend.clone(), session_id).await
+        && let Some(ref host_sha) = world.sync_manifest_sha256
+        && let Some(mod_sync) = ctx.services.mod_sync.as_ref()
+    {
+        let local_sha = mod_sync
+            .generate_manifest(inst_id)
+            .await
+            .map(|(_, sha)| sha)
+            .ok();
+        if local_sha.as_deref() != Some(host_sha.as_str()) {
+            let plan = mod_sync
+                .compute_diff(inst_id, friend.clone(), None)
+                .await?;
+            if !plan.entries.is_empty() {
+                ctx.sink
+                    .emit(CoreEvent::SyncPlanReady {
+                        plan: Box::new(plan),
+                    })
+                    .await;
+                return Ok(());
+            }
+        }
+    }
+
     let (local_port, host_name) = port.join_friend_world_tunnel(friend, session_id).await?;
     ctx.sink
         .emit(CoreEvent::TunnelReady {
@@ -1931,7 +1958,14 @@ async fn launch_instance(
     .await;
 
     ctx.launcher
-        .spawn(id, built, cfg, mgr, ctx.sink.clone())
+        .spawn(
+            id,
+            built,
+            cfg,
+            mgr,
+            ctx.sink.clone(),
+            ctx.services.social_net.clone(),
+        )
         .await
         .map(|_| ())
 }

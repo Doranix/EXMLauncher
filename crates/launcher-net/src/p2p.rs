@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use chrono::Utc;
@@ -21,12 +22,12 @@ use launcher_core::error::{CoreError, CoreResult};
 use launcher_core::fs::safe_join;
 use launcher_core::model::{
     AccessMode, FriendCode, FriendNode, FriendshipState, NodeId, OpenWorld, PresenceStatus,
-    WorldSessionId,
+    SyncManifest, WorldSessionId,
 };
 use launcher_core::runtime::EventSink;
 
 use crate::identity::{LocalIdentity, derive_friend_code, save_friends};
-use crate::social::HostedSession;
+use crate::social::{HostedSession, connect_local_game};
 
 /// ALPN-ідентифікатор глобального протоколу друзів і тунелю EXMLauncher.
 pub const SOCIAL_ALPN: &[u8] = b"exmlauncher/social/1";
@@ -59,6 +60,14 @@ pub enum SocialPacket {
         display_name: String,
         open_world: Option<OpenWorld>,
     },
+    /// Перевірка готовності хоста і відкритого локального порту гри перед стартом Minecraft (#16).
+    TunnelProbe {
+        session_id: Option<WorldSessionId>,
+    },
+    TunnelProbeResp {
+        ok: bool,
+        reason: Option<String>,
+    },
     AckPending,
 }
 
@@ -81,8 +90,116 @@ impl GlobalP2pNode {
             .map_err(|e| {
                 CoreError::TunnelFailed(format!("не вдалося ініціалізувати P2P-вузол iroh: {e}"))
             })?;
+        // Даємо вузлу до 4 с підключитися до найближчого DERP-релею та опублікувати маршрут (#16).
+        let _ = tokio::time::timeout(Duration::from_secs(4), endpoint.online()).await;
         tracing::info!(endpoint_id = %endpoint.id(), "launcher-net: глобальний P2P/Relay вузол запущено");
         Ok(Self { endpoint })
+    }
+
+    /// Завантажує `sync-manifest.json` віддаленого хоста поверх глобального `iroh` QUIC (#18).
+    pub async fn fetch_manifest_from_peer(&self, target_pub: &[u8; 32]) -> CoreResult<SyncManifest> {
+        let pk = PublicKey::from_bytes(target_pub)
+            .map_err(|e| CoreError::InvalidConfig(format!("некоректний ключ хоста: {e}")))?;
+        let ep = self.endpoint.clone();
+        tokio::time::timeout(Duration::from_secs(15), async move {
+            let conn = ep
+                .connect(pk, SOCIAL_ALPN)
+                .await
+                .map_err(|e| CoreError::TunnelFailed(format!("не вдалося з'єднатися з хостом: {e}")))?;
+            let (mut send, mut recv) = conn
+                .open_bi()
+                .await
+                .map_err(|e| CoreError::TunnelFailed(e.to_string()))?;
+            send.write_all(&[TAG_SYNC_MANIFEST])
+                .await
+                .map_err(|e| CoreError::TunnelFailed(e.to_string()))?;
+            let _ = send.finish();
+
+            let mut len_buf = [0u8; 4];
+            recv.read_exact(&mut len_buf)
+                .await
+                .map_err(|_| {
+                    CoreError::SyncConflict(
+                        "хост не повернув sync-manifest (переконайтеся, що світ відкрито у вкладці «Друзі»)"
+                            .into(),
+                    )
+                })?;
+            let len = u32::from_be_bytes(len_buf) as usize;
+            if len == 0 || len > 16 * 1024 * 1024 {
+                return Err(CoreError::InvalidManifest(
+                    "некоректний розмір sync-manifest від хоста".into(),
+                ));
+            }
+            let mut buf = vec![0u8; len];
+            recv.read_exact(&mut buf)
+                .await
+                .map_err(|e| CoreError::TunnelFailed(e.to_string()))?;
+            Ok(serde_json::from_slice(&buf)?)
+        })
+        .await
+        .map_err(|_| {
+            CoreError::Timeout("таймаут отримання списку модів від хоста через P2P".into())
+        })?
+    }
+
+    /// Завантажує файл моду/конфігу напряму з хоста через глобальний `iroh` QUIC (#18).
+    pub async fn fetch_file_from_peer(
+        &self,
+        target_pub: &[u8; 32],
+        rel_path: &str,
+    ) -> CoreResult<Vec<u8>> {
+        let pk = PublicKey::from_bytes(target_pub)
+            .map_err(|e| CoreError::InvalidConfig(format!("некоректний ключ хоста: {e}")))?;
+        let path_bytes = rel_path.as_bytes().to_vec();
+        let path_len = u16::try_from(path_bytes.len())
+            .map_err(|_| CoreError::InvalidConfig("занадто довгий шлях".into()))?;
+        let ep = self.endpoint.clone();
+
+        tokio::time::timeout(Duration::from_secs(45), async move {
+            let conn = ep
+                .connect(pk, SOCIAL_ALPN)
+                .await
+                .map_err(|e| CoreError::TunnelFailed(format!("P2P-файл від хоста: {e}")))?;
+            let (mut send, mut recv) = conn
+                .open_bi()
+                .await
+                .map_err(|e| CoreError::TunnelFailed(e.to_string()))?;
+            send.write_all(&[TAG_SYNC_FILE])
+                .await
+                .map_err(|e| CoreError::TunnelFailed(e.to_string()))?;
+            send.write_all(&path_len.to_be_bytes())
+                .await
+                .map_err(|e| CoreError::TunnelFailed(e.to_string()))?;
+            send.write_all(&path_bytes)
+                .await
+                .map_err(|e| CoreError::TunnelFailed(e.to_string()))?;
+            let _ = send.finish();
+
+            let mut status = [0u8; 1];
+            recv.read_exact(&mut status)
+                .await
+                .map_err(|e| CoreError::TunnelFailed(e.to_string()))?;
+            if status[0] != 0 {
+                return Err(CoreError::NotFound(format!(
+                    "хост не зміг віддати файл {rel_path}"
+                )));
+            }
+            let mut size_buf = [0u8; 8];
+            recv.read_exact(&mut size_buf)
+                .await
+                .map_err(|e| CoreError::TunnelFailed(e.to_string()))?;
+            let size = u64::from_be_bytes(size_buf) as usize;
+            if size > 128 * 1024 * 1024 {
+                return Err(CoreError::InvalidManifest("файл від хоста занадто великий".into()));
+            }
+            let mut data = vec![0u8; size];
+            recv.read_exact(&mut data)
+                .await
+                .map_err(|e| CoreError::TunnelFailed(e.to_string()))?;
+            Ok(data)
+        })
+        .await
+        .map_err(|_| CoreError::Timeout(format!("таймаут завантаження {rel_path} із хоста")))?
     }
 
     /// Надсилає контрольний RPC-пакет віддаленому вузлу (таймаут 8 с) і повертає відповідь.
@@ -129,7 +246,17 @@ impl GlobalP2pNode {
         let pk = PublicKey::from_bytes(&target_pub)
             .map_err(|e| CoreError::InvalidConfig(format!("некоректний ключ хоста: {e}")))?;
 
-        // Швидко перевіряємо, чи доступний хост, відкриваючи QUIC-з'єднання одразу.
+        // 1. Попередньо перевіряємо через TunnelProbe, чи справді відкритий світ і чи слухає порт Minecraft (#16).
+        if let Ok(Some(SocialPacket::TunnelProbeResp { ok: false, reason })) = self
+            .send_control(&target_pub, &SocialPacket::TunnelProbe { session_id })
+            .await
+        {
+            return Err(CoreError::TunnelFailed(reason.unwrap_or_else(|| {
+                "Світ хоста недоступний — переконайтеся, що хост натиснув «Відкрити для мережі» (Open to LAN) у Minecraft.".into()
+            })));
+        }
+
+        // 2. Встановлюємо первинне QUIC-з'єднання до хоста.
         let initial_conn = tokio::time::timeout(
             Duration::from_secs(12),
             self.endpoint.connect(pk, SOCIAL_ALPN),
@@ -137,7 +264,7 @@ impl GlobalP2pNode {
         .await
         .map_err(|_| {
             CoreError::TunnelFailed(
-                "не вдалося підключитися до світу друга (таймаут — перевірте, чи відкритий світ)"
+                "Не вдалося підключитися до світу друга (таймаут P2P/Relay — перевірте, чи відкритий світ)."
                     .into(),
             )
         })?
@@ -603,7 +730,57 @@ async fn handle_control_stream(
                 Some(SocialPacket::FriendRemove)
             }
         }
-        SocialPacket::PresencePong { .. } | SocialPacket::AckPending => None,
+        SocialPacket::TunnelProbe { session_id } => {
+            let session_info: Option<(u16, AccessMode)> = {
+                let h = hosted.read().await;
+                let picked = session_id
+                    .and_then(|sid| h.get(&sid))
+                    .or_else(|| h.values().next());
+                picked.map(|s| (s.lan_port.load(Ordering::Relaxed), s.world.access))
+            };
+            let Some((lan_port, access)) = session_info else {
+                return write_reply_and_ok(
+                    send,
+                    SocialPacket::TunnelProbeResp {
+                        ok: false,
+                        reason: Some("Хост зупинив публікацію світу.".into()),
+                    },
+                )
+                .await;
+            };
+            if access == AccessMode::FriendsOnly {
+                let allowed = friends.read().await.iter().any(|f| {
+                    f.node_id == remote_node_id && f.relation == FriendshipState::Accepted
+                });
+                if !allowed {
+                    return write_reply_and_ok(
+                        send,
+                        SocialPacket::TunnelProbeResp {
+                            ok: false,
+                            reason: Some(
+                                "Доступ до цього світу відкрито лише підтвердженим друзям.".into(),
+                            ),
+                        },
+                    )
+                    .await;
+                }
+            }
+            match connect_local_game(lan_port).await {
+                Ok(_) => Some(SocialPacket::TunnelProbeResp {
+                    ok: true,
+                    reason: None,
+                }),
+                Err(_) => Some(SocialPacket::TunnelProbeResp {
+                    ok: false,
+                    reason: Some(format!(
+                        "Світ у Minecraft хоста не слухає порт {lan_port}. Хосту потрібно в грі натиснути Esc → «Відкрити для мережі» (Open to LAN) — порт підхопиться автоматично."
+                    )),
+                }),
+            }
+        }
+        SocialPacket::PresencePong { .. }
+        | SocialPacket::TunnelProbeResp { .. }
+        | SocialPacket::AckPending => None,
     };
 
     if let Some(r) = reply {
@@ -630,11 +807,13 @@ async fn handle_quic_game_tunnel(
     let session_info: Option<(u16, AccessMode)> = {
         let h = hosted.read().await;
         if req_sid.is_nil() {
-            h.values().next().map(|s| (s.lan_port, s.world.access))
+            h.values()
+                .next()
+                .map(|s| (s.lan_port.load(Ordering::Relaxed), s.world.access))
         } else {
             h.get(&WorldSessionId(req_sid))
                 .or_else(|| h.values().next())
-                .map(|s| (s.lan_port, s.world.access))
+                .map(|s| (s.lan_port.load(Ordering::Relaxed), s.world.access))
         }
     };
 
@@ -653,10 +832,17 @@ async fn handle_quic_game_tunnel(
         }
     }
 
-    let mut local = TcpStream::connect(("127.0.0.1", lan_port))
-        .await
-        .map_err(|e| CoreError::TunnelFailed(format!("LAN-порт {lan_port}: {e}")))?;
+    let mut local = connect_local_game(lan_port).await?;
     bridge_tcp_and_quic(&mut local, q_send, q_recv).await;
+    Ok(())
+}
+
+async fn write_reply_and_ok(
+    send: &mut iroh::endpoint::SendStream,
+    reply: SocialPacket,
+) -> CoreResult<()> {
+    let _ = write_control_frame(send, &reply).await;
+    let _ = send.finish();
     Ok(())
 }
 

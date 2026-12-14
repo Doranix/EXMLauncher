@@ -498,7 +498,31 @@ pub fn rail_style(p: ThemePalette) -> impl Fn(&Theme) -> container::Style {
         border: Border {
             color: p.hairline,
             width: 1.0,
-            radius: Radius::default(),
+            radius: Radius::from(16.0),
+        },
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.34),
+            offset: Vector::new(0.0, 6.0),
+            blur_radius: 18.0,
+        },
+        text_color: Some(p.text_primary),
+        ..Default::default()
+    }
+}
+
+/// Острівковий стиль закріпленої розширеної лівої панелі (#21).
+pub fn rail_island_pinned_style(p: ThemePalette) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(grad2(180.0, with_alpha(p.rail_top, 0.94), with_alpha(p.rail_bot, 0.96))),
+        border: Border {
+            color: with_alpha(p.accent_solid, 0.28),
+            width: 1.0,
+            radius: Radius::from(16.0),
+        },
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.42),
+            offset: Vector::new(0.0, 8.0),
+            blur_radius: 22.0,
         },
         text_color: Some(p.text_primary),
         ..Default::default()

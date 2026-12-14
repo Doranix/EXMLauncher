@@ -68,6 +68,8 @@ pub enum CoreEvent {
     InstanceStateChanged { instance_id: InstanceId, state: InstanceState },
     /// Рядок stdout/stderr гри.
     InstanceLogLine { instance_id: InstanceId, level: LogLevel, text: String },
+    /// Автоматично виявлено реальний LAN-порт, відкритий всередині Minecraft («Open to LAN», #16).
+    LanPortDetected { instance_id: InstanceId, port: u16 },
     AccountsUpdated { accounts: Vec<AccountProfile> },
     /// MSA device-code: показати користувачу код і посилання.
     MsaDeviceCode { user_code: String, verification_uri: String, expires_in_secs: u32 },

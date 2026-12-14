@@ -146,21 +146,34 @@ pub fn view_friends(app: &App, p: ThemePalette) -> Element<'_, Message> {
                 .into()
         };
 
+        let detected_badge: Element<'_, Message> = if let Some(dp) = app.social.detected_lan_port {
+            badge(format!("Порт гри визначено: {dp}"), p.success, true)
+        } else {
+            badge("Автовизначення порту після «Open to LAN»", p.accent_solid, true)
+        };
+
         container(
             column![
-                text("Опублікувати відкритий LAN-світ (Хостинг + Mod Sync)")
-                    .font(fonts::UI_SEMIBOLD)
-                    .size(15)
-                    .color(p.text_primary),
-                text("Відкрий світ для локальної мережі в Minecraft, вкажи LAN-порт нижче — лаунчер автоматично згенерує sync-manifest.json і підніме тунель.")
+                row![
+                    text("Опублікувати світ у глобальну мережу (P2P / Relay + Mod Sync)")
+                        .font(fonts::UI_SEMIBOLD)
+                        .size(15)
+                        .color(p.text_primary),
+                    space::horizontal(),
+                    detected_badge,
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                text("Натисніть «Відкрити друзям» тут, а в Minecraft оберіть Esc → «Відкрити для мережі» (Open to LAN) — EXMLauncher автоматично підхопить порт гри, синхронізує моди друзів і з'єднає через глобальний тунель (LAN працює як запасний режим).")
                     .size(12)
+                    .wrapping(text::Wrapping::WordOrGlyph)
                     .color(p.text_secondary),
                 row![
-                    text_input("LAN-порт (напр. 25565)", &app.social.host_lan_port)
+                    text_input("Порт гри (авто / 25565)", &app.social.host_lan_port)
                         .font(fonts::MONO)
                         .size(12.5)
                         .padding([8, 11])
-                        .width(170)
+                        .width(190)
                         .style(theme::input_style(p))
                         .on_input(Message::HostLanPortChanged),
                     access_pill(p, app.social.host_access, AccessMode::FriendsOnly, "Тільки друзі"),

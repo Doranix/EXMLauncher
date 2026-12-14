@@ -15,6 +15,7 @@ use launcher_core::model::{
 use launcher_core::{CoreEvent, CoreHandle};
 
 use crate::design::icons::Icon;
+use crate::design::motion::SpringValue;
 use crate::design::theme::{BackgroundStyle, ThemeKind};
 
 pub const LOADER_CHOICES: &[LoaderKind] = &[
@@ -52,7 +53,7 @@ impl Section {
             Self::Home => "Головна",
             Self::Catalog => "Каталог модів",
             Self::Servers => "Сервери",
-            Self::Friends => "Друзі та LAN",
+            Self::Friends => "Друзі та мережа",
             Self::ModLibrary => "Мод-база",
             Self::Accounts => "Акаунти",
             Self::Settings => "Налаштування",
@@ -147,11 +148,12 @@ pub enum CharacterMood {
     Celebration,
 }
 
-/// Стан плавних UI-анімацій, переходів та «Ритуалу запуску» (#4 + #9).
+/// Стан плавних фізичних UI-анімацій, переходів та «Ритуалу запуску» (#4, #9, #15).
 #[derive(Debug, Clone)]
 pub struct UiAnimState {
-    pub section_enter_t: f32,
-    pub launch_ritual_t: f32,
+    pub section_spring: SpringValue,
+    pub modal_spring: SpringValue,
+    pub launch_ritual_spring: SpringValue,
     pub launch_ritual_active: bool,
     pub mood: CharacterMood,
     pub mood_timer: f32,
@@ -160,12 +162,21 @@ pub struct UiAnimState {
 impl Default for UiAnimState {
     fn default() -> Self {
         Self {
-            section_enter_t: 1.0,
-            launch_ritual_t: 0.0,
+            section_spring: SpringValue::snappy(1.0),
+            modal_spring: SpringValue::snappy(1.0),
+            launch_ritual_spring: SpringValue::gentle(0.0),
             launch_ritual_active: false,
             mood: CharacterMood::Greeting,
             mood_timer: 3.4,
         }
+    }
+}
+
+impl UiAnimState {
+    pub fn any_spring_moving(&self) -> bool {
+        self.section_spring.is_moving()
+            || self.modal_spring.is_moving()
+            || self.launch_ritual_spring.is_moving()
     }
 }
 
@@ -423,10 +434,13 @@ pub struct SocialUiState {
     pub add_friend_input: String,
     pub join_invite_input: String,
     pub host_lan_port: String,
+    pub detected_lan_port: Option<u16>,
     pub host_access: AccessMode,
     pub active_session_id: Option<WorldSessionId>,
     pub active_invite_code: Option<String>,
     pub sync_plan_modal: Option<SyncPlan>,
+    /// Якщо Pre-Join Sync Gate зупинив вхід заради синхронізації модів — після `SyncCompleted` автоматично заходимо у світ (#17).
+    pub pending_join_after_sync: Option<(NodeId, WorldSessionId, InstanceId)>,
 }
 
 impl Default for SocialUiState {
@@ -436,10 +450,12 @@ impl Default for SocialUiState {
             add_friend_input: String::new(),
             join_invite_input: String::new(),
             host_lan_port: "25565".into(),
+            detected_lan_port: None,
             host_access: AccessMode::FriendsOnly,
             active_session_id: None,
             active_invite_code: None,
             sync_plan_modal: None,
+            pending_join_after_sync: None,
         }
     }
 }
@@ -515,6 +531,7 @@ pub enum Message {
     SetBackgroundStyle(BackgroundStyle),
     CycleTheme,
     RailHovered(bool),
+    ToggleRailPinned,
     GlobalSearchChanged(String),
     GlobalSearchSubmit,
     FocusGlobalSearch,

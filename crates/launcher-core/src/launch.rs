@@ -463,6 +463,7 @@ impl LaunchService {
         config: InstanceConfig,
         instances: InstanceManager,
         sink: EventSink,
+        social_net: Option<Arc<dyn crate::ports::SocialNetPort>>,
     ) -> CoreResult<u32> {
         if self.is_running(instance_id) {
             return Err(CoreError::LaunchFailed("цей інстанс уже запущений".into()));
@@ -553,12 +554,38 @@ impl LaunchService {
                 }
             }
         }
+        // На Windows для запуску самої гри надаємо перевагу `javaw.exe` (без зайвої консолі Java, #19).
+        let effective_program: PathBuf = {
+            #[cfg(windows)]
+            {
+                let is_java_exe = built
+                    .program
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("java.exe"));
+                if is_java_exe {
+                    let javaw = built.program.with_file_name("javaw.exe");
+                    if javaw.is_file() {
+                        javaw
+                    } else {
+                        built.program.clone()
+                    }
+                } else {
+                    built.program.clone()
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                built.program.clone()
+            }
+        };
+
         let mut cmd = if let Some((first, rest)) = wrapper.split_first() {
             let mut c = tokio::process::Command::new(first);
-            c.args(rest).arg(&built.program);
+            c.args(rest).arg(&effective_program);
             c
         } else {
-            tokio::process::Command::new(&built.program)
+            tokio::process::Command::new(&effective_program)
         };
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
@@ -601,10 +628,18 @@ impl LaunchService {
         if let Some(out) = child.stdout.take() {
             let sink = sink.clone();
             let tail = Arc::clone(&log_tail);
+            let social_opt = social_net.clone();
             tokio::spawn(async move {
                 let mut lines = BufReader::new(out).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
                     let level = LogLevel::detect(&line, false);
+                    if let Some(port) = detect_lan_port(&line) {
+                        sink.emit(CoreEvent::LanPortDetected { instance_id, port })
+                            .await;
+                        if let Some(ref sn) = social_opt {
+                            let _ = sn.update_host_lan_port(instance_id, port).await;
+                        }
+                    }
                     if let Ok(mut buf) = tail.lock() {
                         if buf.len() >= 180 {
                             buf.pop_front();
@@ -730,6 +765,35 @@ impl LaunchService {
             }
         }
     }
+}
+
+/// Розпізнає реальний локальний TCP-порт, який Minecraft відкрив після натискання «Open to LAN» (#16).
+pub fn detect_lan_port(line: &str) -> Option<u16> {
+    let lc = line.to_ascii_lowercase();
+    let markers = [
+        "local game hosted on port ",
+        "started serving on ",
+        "listening on port ",
+        "на порті ",
+        "на порту ",
+        "на порте ",
+    ];
+    for m in markers {
+        if let Some(idx) = lc.find(m) {
+            let rest = &line[idx + m.len()..];
+            let digits: String = rest
+                .chars()
+                .skip_while(|c| !c.is_ascii_digit())
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(port) = digits.parse::<u16>()
+                && port >= 1024
+            {
+                return Some(port);
+            }
+        }
+    }
+    None
 }
 
 pub async fn log(sink: &EventSink, instance_id: InstanceId, level: LogLevel, text: String) {
@@ -862,5 +926,26 @@ mod tests {
         // Якщо користувач уже задав власний GC, ми його не перебиваємо
         let custom = jvm_flags_for_profile(JvmProfile::Auto, 25, &["-XX:+UseSerialGC".into()]);
         assert!(custom.is_empty());
+    }
+
+    #[test]
+    fn detects_minecraft_lan_port_from_logs() {
+        assert_eq!(
+            detect_lan_port("[12:34:56] [Render thread/INFO]: [System] [CHAT] Local game hosted on port 51234"),
+            Some(51234)
+        );
+        assert_eq!(
+            detect_lan_port("[Render thread/INFO]: Started serving on 49152"),
+            Some(49152)
+        );
+        assert_eq!(
+            detect_lan_port("[CHAT] Локальна гра на порту 38412"),
+            Some(38412)
+        );
+        assert_eq!(
+            detect_lan_port("[CHAT] Локальный сервер запущен на порту 41000."),
+            Some(41000)
+        );
+        assert_eq!(detect_lan_port("[INFO]: Loaded 1200 recipes"), None);
     }
 }

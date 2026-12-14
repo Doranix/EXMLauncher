@@ -301,6 +301,7 @@ pub async fn execute_sync_plan(
     mod_store_dir: &Path,
     http: &reqwest::Client,
     plan: &SyncPlan,
+    p2p_host: Option<(&crate::p2p::GlobalP2pNode, [u8; 32])>,
     host_endpoint: Option<&str>,
     sink: Option<&EventSink>,
 ) -> CoreResult<InstanceId> {
@@ -399,22 +400,40 @@ pub async fn execute_sync_plan(
         }
     }
 
-    if !cdn_downloads.is_empty() {
-        NetJob::new(cdn_downloads)
-            .execute_with_progress(
-                http,
-                task_id,
-                TaskStage::Syncing,
-                sink,
-                CancellationToken::new(),
-            )
-            .await?;
-    }
+    let sync_res: CoreResult<()> = async {
+        if !cdn_downloads.is_empty() {
+            NetJob::new(cdn_downloads)
+                .execute_with_progress(
+                    http,
+                    task_id,
+                    TaskStage::Syncing,
+                    sink,
+                    CancellationToken::new(),
+                )
+                .await?;
+        }
 
-    if !host_fetches.is_empty() {
-        if let Some(endpoint) = host_endpoint {
+        if !host_fetches.is_empty() {
             for (rel_path, dest, expected_sha256) in host_fetches {
-                let bytes = fetch_file_from_host(endpoint, &rel_path).await?;
+                let bytes = if let Some((p2p, pub_key)) = p2p_host {
+                    match p2p.fetch_file_from_peer(&pub_key, &rel_path).await {
+                        Ok(b) => b,
+                        Err(p2p_err) => {
+                            if let Some(endpoint) = host_endpoint {
+                                fetch_file_from_host(endpoint, &rel_path).await?
+                            } else {
+                                return Err(p2p_err);
+                            }
+                        }
+                    }
+                } else if let Some(endpoint) = host_endpoint {
+                    fetch_file_from_host(endpoint, &rel_path).await?
+                } else {
+                    return Err(CoreError::SyncConflict(
+                        "Потрібні кастомні моди/конфіги з хоста, але вузол хоста недоступний через P2P.".into(),
+                    ));
+                };
+
                 let actual = launcher_core::store::sha256_hex_bytes(&bytes);
                 if !actual.eq_ignore_ascii_case(&expected_sha256) {
                     return Err(CoreError::HashMismatch {
@@ -425,23 +444,25 @@ pub async fn execute_sync_plan(
                 }
                 atomic::write_bytes(&dest, &bytes).await?;
             }
-        } else {
-            return Err(CoreError::SyncConflict(
-                "потрібні кастомні моди/конфіги з хоста, але вузол хоста недоступний".into(),
-            ));
         }
-    }
 
-    atomic::write_json(&inst_dir.join(ROLLBACK_FILE), &rollback).await?;
+        atomic::write_json(&inst_dir.join(ROLLBACK_FILE), &rollback).await?;
+        Ok(())
+    }
+    .await;
 
     if let Some(s) = sink {
-        s.emit(CoreEvent::TaskFinished {
-            task_id,
-            outcome: TaskOutcome::Succeeded,
-        })
-        .await;
+        let outcome = match &sync_res {
+            Ok(()) => TaskOutcome::Succeeded,
+            Err(CoreError::Cancelled) => TaskOutcome::Cancelled,
+            Err(err) => TaskOutcome::Failed {
+                message: err.to_string(),
+            },
+        };
+        s.emit(CoreEvent::TaskFinished { task_id, outcome }).await;
     }
 
+    sync_res?;
     Ok(plan.instance_id)
 }
 
@@ -627,7 +648,7 @@ mod tests {
 
         let http = launcher_core::net_job::build_http_client(std::time::Duration::from_secs(5))
             .unwrap();
-        execute_sync_plan(&instances, &store, &http, &plan, None, None)
+        execute_sync_plan(&instances, &store, &http, &plan, None, None, None)
             .await
             .unwrap();
 

@@ -669,8 +669,12 @@ pub fn view_confirm_delete_modal<'a>(
     .into()
 }
 
-/// Плаваючі тост-сповіщення у правому нижньому куті з адаптивним часом показу й перенесенням рядків (#13, #14).
-pub fn view_toasts<'a>(p: ThemePalette, toasts: &'a [Toast]) -> Element<'a, Message> {
+/// Плаваючі тост-сповіщення у правому нижньому куті з адаптивним часом показу, плавним виїздом та перенесенням рядків (#13, #14, #15).
+pub fn view_toasts<'a>(
+    p: ThemePalette,
+    toasts: &'a [Toast],
+    animate_motion: bool,
+) -> Element<'a, Message> {
     let mut col = column![].spacing(8).align_x(Alignment::End);
     for t in toasts {
         let accent = match t.kind {
@@ -678,6 +682,12 @@ pub fn view_toasts<'a>(p: ThemePalette, toasts: &'a [Toast]) -> Element<'a, Mess
             ToastKind::Success => p.success,
             ToastKind::Warn => p.warn,
             ToastKind::Error => p.danger,
+        };
+        let slide_y = if animate_motion {
+            let age = (t.created_at.elapsed().as_secs_f32() / 0.28).clamp(0.0, 1.0);
+            (1.0 - crate::design::motion::ease_out_expo(age)) * 14.0
+        } else {
+            0.0
         };
         let pill = container(
             row![
@@ -701,7 +711,14 @@ pub fn view_toasts<'a>(p: ThemePalette, toasts: &'a [Toast]) -> Element<'a, Mess
         .padding([10, 14])
         .style(theme::toast_style(p, accent));
 
-        col = col.push(pill);
+        col = col.push(
+            container(pill).padding(iced::Padding {
+                top: slide_y,
+                right: 0.0,
+                bottom: 0.0,
+                left: 0.0,
+            }),
+        );
     }
 
     container(col)

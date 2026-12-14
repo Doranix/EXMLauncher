@@ -237,6 +237,20 @@ pub trait SocialNetPort: Send + Sync {
         ))
     }
 
+    /// Отримати метадані відкритого світу друга (для Pre-Join Mod Sync Gate, #17).
+    async fn get_friend_world(
+        &self,
+        _friend: NodeId,
+        _session_id: WorldSessionId,
+    ) -> Option<OpenWorld> {
+        None
+    }
+
+    /// Автоматично оновити цільовий локальний порт активної хост-сесії після «Open to LAN» у Minecraft (#16).
+    async fn update_host_lan_port(&self, _instance_id: InstanceId, _port: u16) -> CoreResult<()> {
+        Ok(())
+    }
+
     async fn get_identity_and_friends(
         &self,
     ) -> CoreResult<(FriendCode, Vec<crate::model::FriendNode>)> {

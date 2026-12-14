@@ -41,11 +41,16 @@ use crate::p2p::{GlobalP2pNode, SocialPacket};
 use crate::server_mgr::{RunningServer, create_server_from_instance, list_servers, start_server};
 use crate::social::{HostedSession, spawn_lan_discovery, start_host_tunnel, start_local_tunnel_forward};
 
-/// Спільний мережевий контекст для Mod Sync та Social Net (обмін peer endpoints).
+/// Спільний мережевий контекст для Mod Sync та Social Net (глобальний `iroh` P2P + LAN фолбек).
 #[derive(Clone)]
 pub struct NetHub {
     pub paths: AppPaths,
     pub http: reqwest::Client,
+    /// Глобальний P2P/Relay вузол `iroh` (спільний для друзів, тунелів і Mod Sync, #18/#20).
+    pub p2p: Arc<RwLock<Option<GlobalP2pNode>>>,
+    /// Реєстр 32-байтних Ed25519 ключів відомих вузлів (`NodeId -> PublicKey`) для глобального P2P.
+    pub peer_pubkeys: Arc<RwLock<HashMap<NodeId, [u8; 32]>>>,
+    /// Додаткові LAN-адреси як локальний фолбек.
     pub peer_endpoints: Arc<RwLock<HashMap<NodeId, String>>>,
     pub sink: Arc<RwLock<Option<EventSink>>>,
 }
@@ -57,6 +62,8 @@ impl NetHub {
         Self {
             paths,
             http,
+            p2p: Arc::new(RwLock::new(None)),
+            peer_pubkeys: Arc::new(RwLock::new(HashMap::new())),
             peer_endpoints: Arc::new(RwLock::new(HashMap::new())),
             sink: Arc::new(RwLock::new(None)),
         }
@@ -100,17 +107,49 @@ impl ModSyncPort for ModSyncService {
         let remote_manifest = match manifest {
             Some(m) => m,
             None => {
-                let endpoint = self
-                    .hub
-                    .peer_endpoints
-                    .read()
-                    .await
-                    .get(&host)
-                    .cloned()
-                    .ok_or_else(|| {
-                        CoreError::SyncConflict("невідома адреса хоста для отримання sync-manifest".into())
-                    })?;
-                fetch_manifest_from_host(&endpoint).await?
+                // 1. Первинно — глобальна P2P/Relay мережа `iroh` (#18, #20)!
+                let p2p_opt = self.hub.p2p.read().await.clone();
+                let mut pub_opt = self.hub.peer_pubkeys.read().await.get(&host).copied();
+                if pub_opt.is_none()
+                    && let Ok(friends) = load_friends(&self.hub.paths.data_dir.join("friends.json")).await
+                    && let Some(f) = friends.into_iter().find(|f| f.node_id == host)
+                {
+                    self.hub
+                        .peer_pubkeys
+                        .write()
+                        .await
+                        .insert(host.clone(), f.public_key);
+                    pub_opt = Some(f.public_key);
+                }
+
+                let mut p2p_err: Option<CoreError> = None;
+                let fetched_p2p = if let (Some(p2p), Some(pk)) = (p2p_opt, pub_opt) {
+                    match p2p.fetch_manifest_from_peer(&pk).await {
+                        Ok(m) => Some(m),
+                        Err(e) => {
+                            p2p_err = Some(e);
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(m) = fetched_p2p {
+                    m
+                } else if let Some(endpoint) =
+                    self.hub.peer_endpoints.read().await.get(&host).cloned()
+                {
+                    // 2. Додатковий локальний LAN-фолбек
+                    fetch_manifest_from_host(&endpoint).await?
+                } else if let Some(err) = p2p_err {
+                    return Err(err);
+                } else {
+                    return Err(CoreError::SyncConflict(
+                        "Хост недоступний для отримання списку модів — переконайтеся, що друг онлайн і відкрив світ у вкладці «Друзі»."
+                            .into(),
+                    ));
+                }
             }
         };
 
@@ -132,14 +171,21 @@ impl ModSyncPort for ModSyncService {
             .await
             .remove(&plan_id)
             .ok_or_else(|| CoreError::NotFound("план синхронізації не знайдено".into()))?;
+        let p2p_opt = self.hub.p2p.read().await.clone();
+        let pub_opt = self.hub.peer_pubkeys.read().await.get(&plan.host).copied();
         let endpoint = self.hub.peer_endpoints.read().await.get(&plan.host).cloned();
         let sink = self.hub.sink.read().await.clone();
+        let p2p_ref = match (p2p_opt.as_ref(), pub_opt) {
+            (Some(p2p), Some(pk)) => Some((p2p, pk)),
+            _ => None,
+        };
 
         execute_sync_plan(
             &self.hub.paths.instances_dir(),
             &self.hub.paths.mod_store_dir(),
             &self.hub.http,
             &plan,
+            p2p_ref,
             endpoint.as_deref(),
             sink.as_ref(),
         )
@@ -166,7 +212,6 @@ pub struct SocialNetService {
     identity: Arc<RwLock<Option<LocalIdentity>>>,
     friends: Arc<RwLock<Vec<FriendNode>>>,
     hosted: Arc<RwLock<HashMap<WorldSessionId, HostedSession>>>,
-    p2p: Arc<RwLock<Option<GlobalP2pNode>>>,
     discovery_started: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -188,7 +233,6 @@ impl SocialNetService {
             identity: Arc::new(RwLock::new(None)),
             friends: Arc::new(RwLock::new(Vec::new())),
             hosted: Arc::new(RwLock::new(HashMap::new())),
-            p2p: Arc::new(RwLock::new(None)),
             discovery_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
@@ -199,19 +243,25 @@ impl SocialNetService {
         }
         let id = load_or_create_identity(&self.hub.paths.data_dir.join("identity.json")).await?;
         let loaded_friends = load_friends(&self.hub.paths.data_dir.join("friends.json")).await?;
+        {
+            let mut pk_map = self.hub.peer_pubkeys.write().await;
+            for f in &loaded_friends {
+                pk_map.insert(f.node_id.clone(), f.public_key);
+            }
+        }
         *self.identity.write().await = Some(id.clone());
         *self.friends.write().await = loaded_friends;
         Ok(id)
     }
 
     async fn ensure_p2p(&self) -> Option<GlobalP2pNode> {
-        if let Some(node) = self.p2p.read().await.clone() {
+        if let Some(node) = self.hub.p2p.read().await.clone() {
             return Some(node);
         }
         let ident = self.ensure_loaded().await.ok()?;
         match GlobalP2pNode::bind(&ident).await {
             Ok(node) => {
-                *self.p2p.write().await = Some(node.clone());
+                *self.hub.p2p.write().await = Some(node.clone());
                 if let Some(sink) = self.hub.sink.read().await.clone() {
                     let ff = self.hub.paths.data_dir.join("friends.json");
                     node.spawn_accept_loop(
@@ -239,8 +289,14 @@ impl SocialNetService {
     }
 
     async fn emit_friends(&self) {
+        let friends = self.friends.read().await.clone();
+        {
+            let mut pk_map = self.hub.peer_pubkeys.write().await;
+            for f in &friends {
+                pk_map.insert(f.node_id.clone(), f.public_key);
+            }
+        }
         if let Some(sink) = self.hub.sink.read().await.clone() {
-            let friends = self.friends.read().await.clone();
             sink.emit(CoreEvent::FriendsPresenceUpdated { friends }).await;
         }
     }
@@ -505,31 +561,61 @@ impl SocialNetPort for SocialNetService {
             .unwrap_or_else(|| "Світ друга".into());
 
         // 1. Глобальний P2P/Relay тунель через `iroh` (працює через інтернет і NAT!)
+        let mut p2p_error: Option<CoreError> = None;
         if let Some(ref f) = friend_entry
             && let Some(p2p) = self.ensure_p2p().await
-            && let Ok(local_port) = p2p
+        {
+            match p2p
                 .start_local_forward_to_peer(f.public_key, Some(session_id))
                 .await
+            {
+                Ok(local_port) => return Ok((local_port, host_name)),
+                Err(err) => p2p_error = Some(err),
+            }
+        }
+
+        // 2. Фолбек: локальна LAN TCP-адреса (лише якщо вона відома)
+        if let Some(endpoint) = self.hub.peer_endpoints.read().await.get(&friend).cloned()
+            && let Ok(local_port) = start_local_tunnel_forward(endpoint).await
         {
             return Ok((local_port, host_name));
         }
 
-        // 2. Фолбек: локальна LAN TCP-адреса
-        let endpoint = self
-            .hub
-            .peer_endpoints
-            .read()
-            .await
-            .get(&friend)
-            .cloned()
-            .ok_or_else(|| {
-                CoreError::TunnelFailed(
-                    "Не вдалося підключитися до світу друга. Перевірте, чи друг онлайн і чи відкрив світ."
-                        .into(),
-                )
-            })?;
-        let local_port = start_local_tunnel_forward(endpoint).await?;
-        Ok((local_port, host_name))
+        Err(p2p_error.unwrap_or_else(|| {
+            CoreError::TunnelFailed(
+                "Не вдалося підключитися до світу друга. Перевірте, чи друг онлайн і чи натиснув у Minecraft «Відкрити для мережі» (Open to LAN)."
+                    .into(),
+            )
+        }))
+    }
+
+    async fn get_friend_world(
+        &self,
+        friend: NodeId,
+        session_id: WorldSessionId,
+    ) -> Option<OpenWorld> {
+        let list = self.friends.read().await;
+        list.iter()
+            .find(|f| f.node_id == friend)
+            .and_then(|f| f.open_world.clone())
+            .filter(|w| w.session_id == session_id || session_id.0.is_nil())
+    }
+
+    async fn update_host_lan_port(&self, instance_id: InstanceId, port: u16) -> CoreResult<()> {
+        let sessions = self.hosted.read().await;
+        for session in sessions.values() {
+            if session.instance_id == instance_id || sessions.len() == 1 {
+                session
+                    .lan_port
+                    .store(port, std::sync::atomic::Ordering::Relaxed);
+                tracing::info!(
+                    %instance_id,
+                    port,
+                    "launcher-net: автоматично оновлено локальний порт хост-тунелю з логів Minecraft"
+                );
+            }
+        }
+        Ok(())
     }
 
     async fn get_identity_and_friends(&self) -> CoreResult<(FriendCode, Vec<FriendNode>)> {
@@ -545,20 +631,33 @@ impl SocialNetPort for SocialNetService {
             .write()
             .await
             .insert(token.node_id.clone(), token.endpoint.clone());
+        if let Some(pub_key) = token.iroh_key_bytes() {
+            self.hub
+                .peer_pubkeys
+                .write()
+                .await
+                .insert(token.node_id.clone(), pub_key);
+        }
 
         // 1. Спочатку пробуємо глобальний `iroh` P2P/Relay тунель!
+        let mut p2p_err: Option<CoreError> = None;
         if let Some(pub_key) = token.iroh_key_bytes()
             && let Some(p2p) = self.ensure_p2p().await
-            && let Ok(local_port) = p2p
+        {
+            match p2p
                 .start_local_forward_to_peer(pub_key, Some(token.session_id))
                 .await
-        {
-            return Ok((local_port, token.world_name));
+            {
+                Ok(local_port) => return Ok((local_port, token.world_name)),
+                Err(err) => p2p_err = Some(err),
+            }
         }
 
         // 2. Фолбек на прямий LAN TCP
-        let local_port = start_local_tunnel_forward(token.endpoint).await?;
-        Ok((local_port, token.world_name))
+        match start_local_tunnel_forward(token.endpoint).await {
+            Ok(local_port) => Ok((local_port, token.world_name)),
+            Err(lan_err) => Err(p2p_err.unwrap_or(lan_err)),
+        }
     }
 
     async fn attach_sink(&self, sink: EventSink) -> CoreResult<()> {
@@ -575,11 +674,11 @@ impl SocialNetPort for SocialNetService {
                 Arc::clone(&self.hub.peer_endpoints),
                 sink.clone(),
             );
-            // Підіймаємо глобальний `iroh` P2P/Relay вузол у фоні (не блокує старт ядра!)
+            // Підіймаємо глобальний `iroh` P2P/Relay вузол у фоні (спільний у `NetHub` для Social + ModSync!)
             let ident_arc = Arc::clone(&self.identity);
             let friends_arc = Arc::clone(&self.friends);
             let hosted_arc = Arc::clone(&self.hosted);
-            let p2p_arc = Arc::clone(&self.p2p);
+            let p2p_arc = Arc::clone(&self.hub.p2p);
             let ff = self.hub.paths.data_dir.join("friends.json");
             tokio::spawn(async move {
                 let Some(ident) = ident_arc.read().await.clone() else {
