@@ -1,0 +1,22 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+
+# Portable launcher data & runtime files
+/UserData/
+*.log
+*.tmp
+exmlauncher.old.exe
+
+# Editor / OS junk
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo

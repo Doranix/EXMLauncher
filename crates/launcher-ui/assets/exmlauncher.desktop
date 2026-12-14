@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=EXMLauncher
+GenericName=Minecraft Launcher
+Comment=Швидкий нативний лаунчер Minecraft на Rust із HD-скінами та автооптимізацією
+Exec=/home/n1nd0r/.local/bin/exmlauncher
+Icon=/home/n1nd0r/.local/share/icons/hicolor/256x256/apps/exmlauncher.png
+Terminal=false
+Categories=Game;
+Keywords=minecraft;launcher;mods;fabric;forge;neoforge;
+StartupNotify=true
+StartupWMClass=exmlauncher

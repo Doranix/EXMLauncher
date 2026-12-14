@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0D1626"/>
+      <stop offset="100%" stop-color="#172A45"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#2DD4BF"/>
+    </linearGradient>
+    <linearGradient id="faceL" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1E3A5F"/>
+      <stop offset="100%" stop-color="#10213A"/>
+    </linearGradient>
+    <linearGradient id="faceR" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0EA5E9"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="232" height="232" rx="54" fill="url(#bg)" stroke="#38BDF8" stroke-opacity="0.35" stroke-width="4"/>
+  <!-- Isometric crystal cube -->
+  <polygon points="128,46 198,86 128,126 58,86" fill="url(#accent)"/>
+  <polygon points="58,86 128,126 128,208 58,168" fill="url(#faceL)"/>
+  <polygon points="198,86 128,126 128,208 198,168" fill="url(#faceR)"/>
+  <!-- Inner glowing core -->
+  <polygon points="128,74 164,95 128,116 92,95" fill="#E0F2FE" fill-opacity="0.9"/>
+  <path d="M128 126 L128 208" stroke="#7DD3FC" stroke-opacity="0.7" stroke-width="3"/>
+</svg>

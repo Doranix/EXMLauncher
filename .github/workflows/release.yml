@@ -1,0 +1,261 @@
+name: Build & Release EXMLauncher
+
+on:
+  push:
+    branches: [ "main", "master" ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ "main", "master" ]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Unit Tests (Linux)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux Iced GUI dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libgtk-3-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxrandr-dev \
+            libxi-dev \
+            libvulkan-dev \
+            libdbus-1-dev
+
+      - name: Run workspace unit tests
+        run: cargo test --workspace --verbose
+
+  build-linux:
+    name: Build Linux Installers (.deb, .rpm, .AppImage, Arch — glibc 2.35+)
+    needs: test
+    runs-on: ubuntu-24.04
+    container:
+      image: ubuntu:22.04
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      APPIMAGE_EXTRACT_AND_RUN: "1"
+    steps:
+      - name: Install container base tools & Linux build dependencies
+        run: |
+          apt-get update
+          apt-get install -y \
+            ca-certificates \
+            curl \
+            git \
+            build-essential \
+            pkg-config \
+            libssl-dev \
+            libgtk-3-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxrandr-dev \
+            libxi-dev \
+            libvulkan-dev \
+            libdbus-1-dev \
+            patchelf \
+            binutils \
+            file
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        env:
+          EXM_CF_API_KEY: ${{ secrets.EXM_CF_API_KEY }}
+        run: |
+          cargo build --release --bin exmlauncher --locked
+          MAX_GLIBC=$(objdump -T target/release/exmlauncher | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n 1)
+          echo "Max required glibc symbol: $MAX_GLIBC"
+          ls -lh target/release/exmlauncher
+
+      - name: Install packaging tools (cargo-packager & cargo-generate-rpm)
+        run: |
+          cargo install cargo-packager --locked
+          cargo install cargo-generate-rpm --locked
+
+      - name: Bundle Linux installers (.deb / .rpm / .AppImage / Arch)
+        env:
+          EXM_CF_API_KEY: ${{ secrets.EXM_CF_API_KEY }}
+        run: |
+          (cd crates/launcher-ui && cargo packager --release --formats deb) || true
+          (cd crates/launcher-ui && cargo packager --release --formats pacman) || true
+          (cd crates/launcher-ui && cargo packager --release --formats appimage) || (chmod a+rx "$HOME/.cache/.cargo-packager/AppImage/AppRun-"* 2>/dev/null; rm -rf target/packager/.cargo-packager/appimage && cd crates/launcher-ui && cargo packager --release --formats appimage) || true
+          cargo generate-rpm -p crates/launcher-ui || true
+
+          mkdir -p dist-linux
+          cp target/release/exmlauncher dist-linux/EXMLauncher-linux-x86_64
+          find target/packager -maxdepth 2 -type f \( -name "*.deb" -o -name "*.AppImage" -o -name "*.tar.gz" -o -name "PKGBUILD" \) -exec cp {} dist-linux/ \; 2>/dev/null || true
+          find target/generate-rpm -maxdepth 2 -type f -name "*.rpm" -exec cp {} dist-linux/ \; 2>/dev/null || true
+          ls -la dist-linux
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: EXMLauncher-linux-x86_64
+          path: dist-linux/*
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows Installers (.msi, .exe, .zip)
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Windows release binary
+        env:
+          EXM_CF_API_KEY: ${{ secrets.EXM_CF_API_KEY }}
+        run: cargo build --release --bin exmlauncher --locked
+
+      - name: Install cargo-packager
+        run: cargo install cargo-packager --locked
+
+      - name: Bundle Windows installers (.msi / .exe / portable .zip)
+        shell: pwsh
+        env:
+          EXM_CF_API_KEY: ${{ secrets.EXM_CF_API_KEY }}
+        run: |
+          Push-Location crates/launcher-ui
+          cargo packager --release --formats wix; if ($LASTEXITCODE -ne 0) { Write-Warning "cargo packager wix returned non-zero" }
+          cargo packager --release --formats nsis; if ($LASTEXITCODE -ne 0) { Write-Warning "cargo packager nsis returned non-zero" }
+          Pop-Location
+          New-Item -ItemType Directory -Force -Path dist-windows | Out-Null
+          Compress-Archive -Path target/release/exmlauncher.exe -DestinationPath dist-windows/EXMLauncher-windows-x86_64-portable.zip -Force
+          if (Test-Path target/packager) {
+            Get-ChildItem -Path target/packager -Recurse -Include *.msi,*.exe -ErrorAction SilentlyContinue | Copy-Item -Destination dist-windows/ -Force
+          }
+          Get-ChildItem dist-windows
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: EXMLauncher-windows-x86_64
+          path: dist-windows/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [ build-linux, build-windows ]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt and latest.json
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import datetime
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          assets_dir = Path("release-assets")
+          tag = os.environ["TAG_NAME"]
+          repo = os.environ["REPO"]
+          version = tag.lstrip("vV")
+          base_download = f"https://github.com/{repo}/releases/download/{tag}"
+
+          checksum_lines = []
+          manifest_assets = {}
+
+          def classify(name: str):
+              lower = name.lower()
+              if name == "EXMLauncher-linux-x86_64":
+                  return "linux-x86_64-binary"
+              if lower.endswith(".appimage"):
+                  return "linux-x86_64-appimage"
+              if lower.endswith(".deb"):
+                  return "linux-x86_64-deb"
+              if lower.endswith(".rpm"):
+                  return "linux-x86_64-rpm"
+              if lower.endswith(".tar.gz") and "x86_64" in lower:
+                  return "linux-x86_64-arch-tarball"
+              if lower.endswith(".exe"):
+                  return "windows-x86_64-nsis"
+              if lower.endswith(".msi"):
+                  return "windows-x86_64-msi"
+              if lower.endswith(".zip") and "windows" in lower:
+                  return "windows-x86_64-zip"
+              return None
+
+          for p in sorted(assets_dir.iterdir()):
+              if not p.is_file() or p.name in ("SHA256SUMS.txt", "latest.json"):
+                  continue
+              h = hashlib.sha256()
+              with p.open("rb") as f:
+                  for chunk in iter(lambda: f.read(65536), b""):
+                      h.update(chunk)
+              digest = h.hexdigest()
+              size = p.stat().st_size
+              checksum_lines.append(f"{digest}  {p.name}")
+
+              key = classify(p.name)
+              if key:
+                  manifest_assets[key] = {
+                      "filename": p.name,
+                      "url": f"{base_download}/{p.name}",
+                      "sha256": digest,
+                      "size": size,
+                  }
+
+          (assets_dir / "SHA256SUMS.txt").write_text("\n".join(checksum_lines) + "\n", encoding="utf-8")
+
+          manifest = {
+              "version": version,
+              "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "release_url": f"https://github.com/{repo}/releases/tag/{tag}",
+              "notes": f"EXMLauncher {tag}",
+              "assets": manifest_assets,
+          }
+          (assets_dir / "latest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          print("Generated latest.json:")
+          print((assets_dir / "latest.json").read_text(encoding="utf-8"))
+          PY
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true
