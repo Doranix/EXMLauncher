@@ -20,3 +20,11 @@ Thumbs.db
 .vscode/
 *.swp
 *.swo
+
+# Local notes & AI agents
+PRISM_NOTES.md
+STYLE_GUIDE.md
+rust_minecraft_launcher.md
+ARCHITECTURE_NOTES.md
+docs/
+.agents/
