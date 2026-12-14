@@ -318,6 +318,16 @@ impl InstanceManager {
 
     /// Сканує `saves/` (із `level.dat` + `icon.png`), `servers.dat`, `resourcepacks/`, `shaderpacks/`, `screenshots/`.
     pub async fn list_assets(&self, id: InstanceId) -> CoreResult<crate::model::InstanceAssets> {
+        self.list_assets_with_cache(id, None).await
+    }
+
+    /// Перелічує світи, сервери, ресурспаки, шейдери й скріншоти інстансу;
+    /// при наявності `cache_dir` додатково витягує `pack.png` із `.zip` ресурспаків/шейдерів.
+    pub async fn list_assets_with_cache(
+        &self,
+        id: InstanceId,
+        cache_dir: Option<&Path>,
+    ) -> CoreResult<crate::model::InstanceAssets> {
         let cfg = self.load(id).await?;
         let game_dir = self.instance_dir(id).join(&cfg.game_dir_name);
 
@@ -379,10 +389,28 @@ impl InstanceManager {
         .await
         .unwrap_or_default();
 
-        let resourcepacks = scan_asset_files(&game_dir.join("resourcepacks"), &["zip"]).await;
-        let shaderpacks = scan_asset_files(&game_dir.join("shaderpacks"), &["zip"]).await;
-        let screenshots =
-            scan_asset_files(&game_dir.join("screenshots"), &["png", "jpg", "jpeg"]).await;
+        let pack_icon_cache = cache_dir.map(|d| d.join("pack_icons"));
+        let resourcepacks = scan_asset_files(
+            &game_dir.join("resourcepacks"),
+            &["zip"],
+            pack_icon_cache.as_deref(),
+            false,
+        )
+        .await;
+        let shaderpacks = scan_asset_files(
+            &game_dir.join("shaderpacks"),
+            &["zip"],
+            pack_icon_cache.as_deref(),
+            false,
+        )
+        .await;
+        let screenshots = scan_asset_files(
+            &game_dir.join("screenshots"),
+            &["png", "jpg", "jpeg"],
+            None,
+            true,
+        )
+        .await;
 
         Ok(crate::model::InstanceAssets {
             worlds,
@@ -483,6 +511,8 @@ struct PwIndexSummary {
 async fn scan_asset_files(
     dir: &Path,
     exts: &[&str],
+    icon_cache_dir: Option<&Path>,
+    self_as_icon: bool,
 ) -> Vec<crate::model::AssetFileEntry> {
     let mut out = Vec::new();
     let Ok(mut rd) = tokio::fs::read_dir(dir).await else {
@@ -491,6 +521,9 @@ async fn scan_asset_files(
     while let Ok(Some(entry)) = rd.next_entry().await {
         let path = entry.path();
         let file_name = entry.file_name().to_string_lossy().into_owned();
+        if file_name.starts_with('.') {
+            continue;
+        }
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
@@ -508,15 +541,103 @@ async fn scan_asset_files(
         let modified = meta
             .and_then(|m| m.modified().ok())
             .map(chrono::DateTime::<chrono::Utc>::from);
+
+        let icon_path = if self_as_icon && !is_dir {
+            Some(path.clone())
+        } else if is_dir {
+            let direct = path.join("pack.png");
+            direct.is_file().then_some(direct)
+        } else if let Some(cache_root) = icon_cache_dir {
+            let zip_path = path.clone();
+            let cache_root = cache_root.to_path_buf();
+            let mtime_secs = modified.map(|d| d.timestamp()).unwrap_or(0);
+            tokio::task::spawn_blocking(move || {
+                extract_pack_icon_sync(&zip_path, &cache_root, size_bytes, mtime_secs)
+            })
+            .await
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
+
         out.push(crate::model::AssetFileEntry {
             file_name,
             full_path: path,
             size_bytes,
             modified,
+            icon_path,
         });
     }
     out.sort_by(|a, b| b.modified.cmp(&a.modified));
     out
+}
+
+/// Витягує `pack.png` (або `icon.png`) із `.zip`-архіву ресурспаку/шейдеру в кеш-файл PNG.
+fn extract_pack_icon_sync(
+    zip_path: &Path,
+    cache_root: &Path,
+    size_bytes: u64,
+    mtime_secs: i64,
+) -> Option<PathBuf> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let mut hasher = Sha256::new();
+    hasher.update(zip_path.to_string_lossy().as_bytes());
+    hasher.update(size_bytes.to_le_bytes());
+    hasher.update(mtime_secs.to_le_bytes());
+    let key = &hex::encode(hasher.finalize())[..20];
+    let cached = cache_root.join(format!("{key}.png"));
+    if cached.is_file() {
+        return Some(cached);
+    }
+    let sentinel = cache_root.join(format!("{key}.none"));
+    if sentinel.is_file() {
+        return None;
+    }
+
+    let file = std::fs::File::open(zip_path).ok()?;
+    let mut archive = zip::ZipArchive::new(file).ok()?;
+    let mut matched_idx: Option<usize> = None;
+    for i in 0..archive.len() {
+        let Ok(entry) = archive.by_index(i) else {
+            continue;
+        };
+        if entry.is_dir() {
+            continue;
+        }
+        let name = entry.name().trim_start_matches("./");
+        if name.eq_ignore_ascii_case("pack.png")
+            || name.eq_ignore_ascii_case("icon.png")
+            || name.eq_ignore_ascii_case("logo.png")
+        {
+            matched_idx = Some(i);
+            break;
+        }
+    }
+
+    let _ = std::fs::create_dir_all(cache_root);
+    let Some(idx) = matched_idx else {
+        let _ = std::fs::write(&sentinel, b"");
+        return None;
+    };
+
+    let mut entry = archive.by_index(idx).ok()?;
+    if entry.size() > 4 * 1024 * 1024 {
+        let _ = std::fs::write(&sentinel, b"");
+        return None;
+    }
+    let mut buf = Vec::with_capacity(entry.size().min(256 * 1024) as usize);
+    entry.read_to_end(&mut buf).ok()?;
+    let img = image::load_from_memory(&buf).ok()?;
+    let thumb = if img.width() > 96 || img.height() > 96 {
+        img.thumbnail(96, 96)
+    } else {
+        img
+    };
+    thumb.save_with_format(&cached, image::ImageFormat::Png).ok()?;
+    Some(cached)
 }
 
 fn copy_tree_sync(src: &Path, dst: &Path, prefer_hardlink: bool) -> CoreResult<()> {

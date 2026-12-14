@@ -1,5 +1,7 @@
 //! Точка входу графічної оболонки EXMLauncher (`exmlauncher`).
 
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod app;
 mod design;
 mod state;

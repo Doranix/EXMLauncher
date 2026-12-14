@@ -55,12 +55,14 @@ fn cached_artwork_handle(kind: ThemeKind) -> image::Handle {
 /// Головний фон вікна:
 /// - Шар 1: кешований сюжетний арт-фон (`OnceLock`, не блимає!) або безшовний Canvas-пейзаж;
 /// - Шар 2 (якщо `animated == true`): унікальна фірмова анімація під сюжет кожної теми.
+#[allow(clippy::too_many_arguments)]
 pub fn theme_backdrop<'a, Message: 'a>(
     cache: &'a Cache,
     kind: ThemeKind,
     bg_style: BackgroundStyle,
     animated: bool,
     time_secs: f32,
+    launch_boost: f32,
     p: ThemePalette,
 ) -> Element<'a, Message> {
     let base: Element<'a, Message> = if bg_style == BackgroundStyle::Artwork {
@@ -82,10 +84,12 @@ pub fn theme_backdrop<'a, Message: 'a>(
         ambient_backdrop(cache, kind, p)
     };
 
-    if animated {
+    if animated || launch_boost > 0.01 {
         let particles: Element<'a, Message> = Canvas::new(LiveWallpaperCanvas {
             kind,
             time: time_secs,
+            launch_boost,
+            show_ambient: animated,
             palette: p,
         })
         .width(Length::Fill)
@@ -208,10 +212,12 @@ impl<Message> canvas::Program<Message> for AmbientBackdrop<'_> {
     }
 }
 
-/// Живі анімовані шпалери — кожна тема має свій унікальний сюжетний рух частинок.
+/// Живі анімовані шпалери — кожна тема має свій унікальний сюжетний рух частинок + «Ритуал запуску» (#4, #9).
 struct LiveWallpaperCanvas {
     kind: ThemeKind,
     time: f32,
+    launch_boost: f32,
+    show_ambient: bool,
     palette: ThemePalette,
 }
 
@@ -229,10 +235,12 @@ impl<Message> canvas::Program<Message> for LiveWallpaperCanvas {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         let w = bounds.width;
         let h = bounds.height;
-        let t = self.time;
+        let boost = self.launch_boost.clamp(0.0, 1.0);
+        let t = self.time * (1.0 + boost * 0.55);
         let p = self.palette;
 
-        match self.kind {
+        if self.show_ambient {
+            match self.kind {
             ThemeKind::GraphiteAurora => {
                 // Фірмова анімація: живі багатошарові стрічки північного сяйва + вертикальні штори світла
                 for ribbon in 0..3 {
@@ -559,6 +567,47 @@ impl<Message> canvas::Program<Message> for LiveWallpaperCanvas {
                     };
                     frame.fill(&petal, with_alpha(col, 0.46));
                 }
+            }
+        }
+        }
+
+        // «Ритуал запуску» (Launch Choreography, #9): м'які портальні кільця та висхідні світлові іскри
+        if boost > 0.01 {
+            let cx = w * 0.52;
+            let cy = h * 0.28;
+            for ring_i in 0..3u32 {
+                let phase = (self.time * 0.65 + ring_i as f32 * 0.333) % 1.0;
+                let radius = 42.0 + phase * 220.0;
+                let alpha = (1.0 - phase).powf(1.5) * 0.24 * boost;
+                let col = if ring_i % 2 == 0 {
+                    p.accent_top
+                } else {
+                    p.aurora_primary
+                };
+                frame.stroke(
+                    &Path::circle(Point::new(cx, cy), radius),
+                    Stroke::default()
+                        .with_color(with_alpha(col, alpha))
+                        .with_width(2.2 * (1.0 - phase * 0.5)),
+                );
+            }
+            for i in 0..16u32 {
+                let fi = i as f32;
+                let prog = (hash01(i, 901) + self.time * (0.45 + hash01(i, 902) * 0.35)) % 1.0;
+                let angle = hash01(i, 903) * std::f32::consts::TAU + self.time * 0.4;
+                let dist = (1.0 - prog) * 180.0 + 18.0;
+                let px = cx + angle.cos() * dist;
+                let py = cy + angle.sin() * dist * 0.55 - prog * 36.0;
+                let fade = (prog * 4.0).min(1.0) * (1.0 - prog).min(1.0) * boost;
+                let col = if i % 2 == 0 {
+                    p.accent_solid
+                } else {
+                    p.aurora_secondary
+                };
+                frame.fill(
+                    &Path::circle(Point::new(px, py), 2.4 + (fi % 3.0) * 0.6),
+                    with_alpha(col, 0.65 * fade),
+                );
             }
         }
 

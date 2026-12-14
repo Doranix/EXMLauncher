@@ -140,6 +140,8 @@ pub struct AssetFileEntry {
     pub full_path: std::path::PathBuf,
     pub size_bytes: u64,
     pub modified: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub icon_path: Option<std::path::PathBuf>,
 }
 
 /// Увесь додатковий контент інстансу (для вкладок Horizon: Світи, Сервери, Ресурспаки, Шейдери, Скріншоти).

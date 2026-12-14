@@ -35,6 +35,8 @@ struct CfPagination {
 #[serde(rename_all = "camelCase")]
 pub struct CfMod {
     pub id: u64,
+    #[serde(default)]
+    pub class_id: u32,
     pub slug: String,
     pub name: String,
     #[serde(default)]

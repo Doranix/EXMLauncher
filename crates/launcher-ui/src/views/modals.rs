@@ -57,6 +57,12 @@ pub fn view_create_modal<'a>(
                 .on_press(Message::FormTabSelected(tab)),
         );
     }
+    tab_strip = tab_strip.push(space::horizontal()).push(
+        button(text("Знайти модпак ↗").font(fonts::UI_SEMIBOLD).size(12))
+            .padding([6, 12])
+            .style(theme::primary_button_style(p))
+            .on_press(Message::OpenModpackCatalogFromCreateModal),
+    );
 
     if form.tab != CreateModalTab::FromScratch {
         let import_body: Element<'_, Message> = match form.tab {
@@ -663,7 +669,7 @@ pub fn view_confirm_delete_modal<'a>(
     .into()
 }
 
-/// Плаваючі тост-сповіщення у правому нижньому куті (авто-зникнення 4 с).
+/// Плаваючі тост-сповіщення у правому нижньому куті з адаптивним часом показу й перенесенням рядків (#13, #14).
 pub fn view_toasts<'a>(p: ThemePalette, toasts: &'a [Toast]) -> Element<'a, Message> {
     let mut col = column![].spacing(8).align_x(Alignment::End);
     for t in toasts {
@@ -678,17 +684,21 @@ pub fn view_toasts<'a>(p: ThemePalette, toasts: &'a [Toast]) -> Element<'a, Mess
                 status_dot(accent, 9.0),
                 text(&t.message)
                     .font(fonts::UI_REGULAR)
-                    .size(12)
+                    .size(12.5)
+                    .wrapping(text::Wrapping::WordOrGlyph)
+                    .width(Length::Fill)
                     .color(p.text_primary),
                 button(text("✕").size(11))
                     .padding([2, 6])
                     .style(theme::ghost_button_style(p))
                     .on_press(Message::DismissToast(t.id)),
             ]
-            .spacing(8)
+            .spacing(10)
             .align_y(Alignment::Center),
         )
-        .padding([9, 14])
+        .width(Length::Fixed(390.0))
+        .max_width(420)
+        .padding([10, 14])
         .style(theme::toast_style(p, accent));
 
         col = col.push(pill);

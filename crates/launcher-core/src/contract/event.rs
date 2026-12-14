@@ -10,11 +10,12 @@ use crate::error::ErrorCode;
 use crate::java::{AvailableJavaReleases, JavaInstallation};
 use crate::meta::VersionEntry;
 use crate::model::{
-    AccountProfile, ArtifactDestination, ArtifactId, ComponentList, ContentSearchHit, FriendCode,
-    FriendNode, InstalledMod, InstanceAssets, InstanceConfig, InstanceId, InstanceState,
-    InstanceSuggestion, InstanceSummary, InterceptedArtifact, LoaderKind, LogLevel, ModUpdateInfo,
-    OnlineSkinHit, OpenWorld, ServerConfig, ServerId, ServerState, ServerStats, StoredMod,
-    SyncPlan, TaskId, TaskOutcome, TaskStage, WardrobeState, WorldSessionId,
+    AccountProfile, ArtifactDestination, ArtifactId, ComponentList, ContentPlatform,
+    ContentSearchHit, FriendCode, FriendNode, InstalledMod, InstanceAssets, InstanceConfig,
+    InstanceId, InstanceState, InstanceSuggestion, InstanceSummary, InterceptedArtifact,
+    LoaderKind, LogLevel, ModUpdateInfo, NodeId, OnlineSkinHit, OpenWorld, ServerConfig, ServerId,
+    ServerState, ServerStats, StoredMod, SyncPlan, TaskId, TaskOutcome, TaskStage, WardrobeState,
+    WorldSessionId,
 };
 
 /// Подія від ядра до UI.
@@ -33,7 +34,12 @@ pub enum CoreEvent {
     },
 
     // ───────────── Задачі ─────────────
-    TaskStarted { task_id: TaskId, title: String },
+    TaskStarted {
+        task_id: TaskId,
+        title: String,
+        #[serde(default)]
+        instance_id: Option<InstanceId>,
+    },
     TaskProgress {
         task_id: TaskId,
         stage: TaskStage,
@@ -68,6 +74,16 @@ pub enum CoreEvent {
 
     // ───────────── Фаза 2 ─────────────
     ContentSearchResults { hits: Vec<ContentSearchHit>, total: u32 },
+    /// Завершення встановлення проєкту з Каталогу (моду/ресурспаку/шейдеру/модпаку) для фідбеку на картці.
+    ContentInstallFinished {
+        instance_id: Option<InstanceId>,
+        platform: ContentPlatform,
+        project_id: String,
+        success: bool,
+        message: Option<String>,
+    },
+    /// Закешована іконка проєкту з Каталогу готова на диску (`cache/icons/<hash>.png`).
+    CatalogIconReady { url: String, path: PathBuf },
     ModLibraryListed { mods: Vec<StoredMod> },
     /// `download-interceptor` знайшов мод/модпак → показати модалку.
     ArtifactIntercepted {
@@ -82,6 +98,10 @@ pub enum CoreEvent {
 
     // ───────────── Фаза 4 ─────────────
     FriendsPresenceUpdated { friends: Vec<FriendNode> },
+    /// Отримано новий вхідний запит у друзі через глобальну P2P-мережу.
+    FriendRequestReceived { node_id: NodeId, display_name: String },
+    /// Запит у друзі надіслано (або поставлено в чергу до появи друга онлайн).
+    FriendRequestSent { display_name: String, delivered_online: bool },
     WorldHosted { world: Box<OpenWorld> },
     WorldHostingStopped { session_id: WorldSessionId },
 

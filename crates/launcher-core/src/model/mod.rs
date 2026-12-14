@@ -25,7 +25,9 @@ pub use artifact::{
     Compatibility, ContentPlatform, DetectionSignal, InstanceSuggestion, InterceptedArtifact,
 };
 pub use component::{ComponentList, ComponentRequirement, ComponentSpec, LoaderKind};
-pub use friend::{AccessMode, FriendCode, FriendNode, OpenWorld, OpenWorldKind, PresenceStatus};
+pub use friend::{
+    AccessMode, FriendCode, FriendNode, FriendshipState, OpenWorld, OpenWorldKind, PresenceStatus,
+};
 pub use ids::{
     AccountId, ArtifactId, InstanceId, NodeId, ServerId, SyncPlanId, TaskId, WorldSessionId,
 };

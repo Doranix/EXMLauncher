@@ -91,8 +91,12 @@ pub fn view_home(app: &App, p: ThemePalette) -> Element<'_, Message> {
         );
     }
 
-    // 2. Смуга активних задач завантаження/підготовки
-    for task in &app.active_tasks {
+    // 2. Смуга активних задач завантаження/підготовки — ізольована по інстансу (#11)
+    for task in app
+        .active_tasks
+        .iter()
+        .filter(|t| t.instance_id.is_none() || t.instance_id == Some(inst.id))
+    {
         page = page.push(view_active_task_bar(p, task));
     }
 
@@ -173,7 +177,7 @@ fn view_empty_welcome(app: &App, p: ThemePalette) -> Element<'_, Message> {
 /// під ними — виразна кнопка «▶ Грати» по центру та по 3 скляні кнопки дій симетрично по боках;
 /// нижче — компактна капсула приєднання до друга / імпорту.
 fn view_open_hero<'a>(
-    _app: &'a App,
+    app: &'a App,
     inst: &'a InstanceSummary,
     p: ThemePalette,
 ) -> Element<'a, Message> {
@@ -245,18 +249,41 @@ fn view_open_hero<'a>(
         .style(theme::danger_button_style(p))
         .on_press(Message::KillInstance(inst.id))
         .into(),
-        InstanceState::Preparing { .. } | InstanceState::Stopping => button(
-            row![
-                icon(Icon::Refresh, 15.0, p.text_secondary),
-                text("Підготовка…").font(fonts::UI_SEMIBOLD).size(15),
-            ]
-            .spacing(9)
-            .align_y(Alignment::Center),
-        )
-        .height(46)
-        .padding([10, 30])
-        .style(theme::secondary_button_style(p))
-        .into(),
+        InstanceState::Preparing { .. } | InstanceState::Stopping => {
+            let ritual_stage = app
+                .active_tasks
+                .iter()
+                .find(|t| t.instance_id == Some(inst.id))
+                .map(|t| match t.stage {
+                    TaskStage::ProvisioningJava => "Перевірка Java…",
+                    TaskStage::Downloading => "Завантаження світу…",
+                    TaskStage::Verifying => "Перевірка цілісності…",
+                    TaskStage::Extracting => "Розпакування ресурсів…",
+                    TaskStage::Installing => "Налаштування лоадера…",
+                    TaskStage::Launching | TaskStage::Finalizing => "Портал у світ…",
+                    _ => "Відкриття порталу…",
+                })
+                .unwrap_or(if matches!(inst.state, InstanceState::Stopping) {
+                    "Закриття світу…"
+                } else {
+                    "Портал у світ…"
+                });
+            button(
+                row![
+                    icon(Icon::Sparkles, 15.0, p.accent_solid),
+                    text(ritual_stage)
+                        .font(fonts::UI_SEMIBOLD)
+                        .size(14.5)
+                        .color(p.text_primary),
+                ]
+                .spacing(9)
+                .align_y(Alignment::Center),
+            )
+            .height(46)
+            .padding([10, 28])
+            .style(theme::secondary_button_style(p))
+            .into()
+        }
         _ => button(
             row![
                 icon(Icon::Play, 15.0, p.text_inverse),
@@ -351,9 +378,21 @@ fn view_open_hero<'a>(
     .spacing(8)
     .align_y(Alignment::Center);
 
-    // Чистий Hero (Ідея #16): жодних імпортів і друзів біля «Грати» — лише назва, статус і Командний центр.
+    let (greeting_badge, greeting_line) = app.story_greeting();
+    let story_strip = row![
+        badge(greeting_badge, p.aurora_primary, true),
+        text(greeting_line)
+            .font(fonts::UI_REGULAR)
+            .size(12)
+            .color(p.text_secondary),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    // Чистий Hero з сюжетним вітанням (Ідея #9 + #16)
     container(
         column![
+            story_strip,
             title_row,
             meta_row,
             space::vertical().height(10),
@@ -434,15 +473,30 @@ fn view_frosted_sheet<'a>(
         .into(),
         (InstanceTab::Mods, Some(d)) => view_mods_tab(app, d, p),
         (InstanceTab::Worlds, Some(d)) => view_worlds_tab(d, p),
-        (InstanceTab::ResourcePacks, Some(d)) => {
-            view_asset_list_tab("Пакети ресурсів", &d.assets.resourcepacks, inst.id, p)
-        }
-        (InstanceTab::Shaders, Some(d)) => {
-            view_asset_list_tab("Шейдерпаки (Shaders)", &d.assets.shaderpacks, inst.id, p)
-        }
-        (InstanceTab::Screenshots, Some(d)) => {
-            view_asset_list_tab("Знімки екрана", &d.assets.screenshots, inst.id, p)
-        }
+        (InstanceTab::ResourcePacks, Some(d)) => view_asset_list_tab(
+            app,
+            "Пакети ресурсів",
+            Icon::Layers,
+            &d.assets.resourcepacks,
+            inst.id,
+            p,
+        ),
+        (InstanceTab::Shaders, Some(d)) => view_asset_list_tab(
+            app,
+            "Шейдерпаки (Shaders)",
+            Icon::Sparkles,
+            &d.assets.shaderpacks,
+            inst.id,
+            p,
+        ),
+        (InstanceTab::Screenshots, Some(d)) => view_asset_list_tab(
+            app,
+            "Знімки екрана",
+            Icon::Image,
+            &d.assets.screenshots,
+            inst.id,
+            p,
+        ),
         (InstanceTab::VersionLoader, Some(d)) => view_version_tab(app, d, p),
         (InstanceTab::Settings, Some(d)) => view_settings_tab(app, d, p),
     };
@@ -923,7 +977,9 @@ fn view_worlds_tab<'a>(detail: &'a InstanceDetailState, p: ThemePalette) -> Elem
 }
 
 fn view_asset_list_tab<'a>(
+    app: &'a App,
     title: &'static str,
+    fallback_icon: Icon,
     files: &'a [AssetFileEntry],
     inst_id: InstanceId,
     p: ThemePalette,
@@ -963,9 +1019,36 @@ fn view_asset_list_tab<'a>(
 
     let mut list = column![].spacing(6);
     for f in files {
+        let thumb: Element<'_, Message> = if let Some(ref ic_path) = f.icon_path {
+            let handle = app
+                .cached_avatar(ic_path)
+                .unwrap_or_else(|| image::Handle::from_path(ic_path));
+            container(
+                image(handle)
+                    .width(36)
+                    .height(36)
+                    .content_fit(ContentFit::Cover),
+            )
+            .width(38)
+            .height(38)
+            .center_x(38)
+            .center_y(38)
+            .style(theme::console_box_style(p))
+            .into()
+        } else {
+            container(icon(fallback_icon, 17.0, p.accent_solid))
+                .width(38)
+                .height(38)
+                .center_x(38)
+                .center_y(38)
+                .style(theme::console_box_style(p))
+                .into()
+        };
+
         list = list.push(
             container(
                 row![
+                    thumb,
                     column![
                         text(&f.file_name)
                             .font(fonts::UI_SEMIBOLD)
@@ -983,6 +1066,7 @@ fn view_asset_list_tab<'a>(
                         .style(theme::secondary_button_style(p))
                         .on_press(Message::OpenPath(f.full_path.clone())),
                 ]
+                .spacing(12)
                 .align_y(Alignment::Center),
             )
             .width(Length::Fill)
@@ -1463,7 +1547,7 @@ fn view_active_task_bar<'a>(p: ThemePalette, task: &'a ActiveTask) -> Element<'a
         TaskStage::Finalizing => "Завершення",
     };
 
-    let (pct, bytes_label) = match task.bytes_total {
+    let (target_pct, bytes_label) = match task.bytes_total {
         Some(total) if total > 0 => {
             let ratio = (task.bytes_done as f32 / total as f32).clamp(0.0, 1.0);
             (
@@ -1477,6 +1561,11 @@ fn view_active_task_bar<'a>(p: ThemePalette, task: &'a ActiveTask) -> Element<'a
             )
         }
         _ => (18.0, stage_label.to_owned()),
+    };
+    let pct = if task.display_progress > 0.1 {
+        task.display_progress.clamp(0.0, 100.0)
+    } else {
+        target_pct
     };
 
     container(

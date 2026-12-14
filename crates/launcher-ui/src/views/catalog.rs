@@ -1,7 +1,7 @@
 //! Екрани каталогу модів (Modrinth API v2 + CurseForge API v1) та локальної мод-бази (`store/mods/`).
 
-use iced::widget::{button, column, container, row, scrollable, space, text, text_input};
-use iced::{Alignment, Element, Length};
+use iced::widget::{button, column, container, image, row, scrollable, space, text, text_input};
+use iced::{Alignment, ContentFit, Element, Length};
 
 use launcher_core::model::{ContentPlatform, ContentType};
 
@@ -136,48 +136,70 @@ pub fn view_catalog(app: &App, p: ThemePalette) -> Element<'_, Message> {
     .spacing(6)
     .align_y(Alignment::Center);
 
-    // Вибір цільового інстансу + жорсткий індикатор сумісності (Ідея #15)
-    let mut target_row = row![
-        text("Для збірки:")
-            .font(fonts::UI_REGULAR)
-            .size(12)
-            .color(p.text_secondary),
-    ]
-    .spacing(6)
-    .align_y(Alignment::Center);
+    let is_modpack_mode =
+        cat.content_type == ContentType::Modpack || cat.platform == ContentPlatform::Ftb;
 
-    if app.instances.is_empty() {
-        target_row = target_row.push(
-            text("Створи збірку, щоб встановлювати моди в один клік.")
-                .size(12)
-                .color(p.warn),
-        );
+    // Вибір цільового інстансу + індикатор сумісності (для модпаків — автоматичне створення збірки, #3)
+    let mut target_row = row![].spacing(6).align_y(Alignment::Center);
+
+    if is_modpack_mode {
+        target_row = target_row.push(badge(
+            "Модпак автоматично створить нову збірку з потрібним лоадером",
+            p.accent_solid,
+            true,
+        ));
     } else {
-        for inst in app.instances.iter().take(6) {
-            let active = target_inst.is_some_and(|t| t.id == inst.id);
-            let lbl = format!("{} ({})", inst.name, inst.minecraft_version);
+        target_row = target_row.push(
+            text("Для збірки:")
+                .font(fonts::UI_REGULAR)
+                .size(12)
+                .color(p.text_secondary),
+        );
+        if app.instances.is_empty() {
             target_row = target_row.push(
-                button(text(lbl).font(fonts::UI_REGULAR).size(11))
-                    .padding([4, 10])
-                    .style(theme::pill_button_style(p, active))
-                    .on_press(Message::CatalogTargetInstanceSelected(inst.id)),
+                text("Створи збірку, щоб встановлювати моди, ресурспаки та шейдери в один клік.")
+                    .size(12)
+                    .color(p.warn),
             );
-        }
-        if let Some(inst) = target_inst {
-            let loader_name = inst
-                .loader
-                .as_ref()
-                .map(|(k, _)| k.display_name())
-                .unwrap_or("Vanilla");
-            target_row = target_row.push(space::horizontal()).push(badge(
-                format!("Лише сумісні: MC {} · {loader_name}", inst.minecraft_version),
-                if inst.loader.is_some() {
-                    p.success
-                } else {
-                    p.warn
-                },
-                true,
-            ));
+        } else {
+            for inst in app.instances.iter().take(6) {
+                let active = target_inst.is_some_and(|t| t.id == inst.id);
+                let lbl = format!("{} ({})", inst.name, inst.minecraft_version);
+                target_row = target_row.push(
+                    button(text(lbl).font(fonts::UI_REGULAR).size(11))
+                        .padding([4, 10])
+                        .style(theme::pill_button_style(p, active))
+                        .on_press(Message::CatalogTargetInstanceSelected(inst.id)),
+                );
+            }
+            if let Some(inst) = target_inst {
+                let loader_name = inst
+                    .loader
+                    .as_ref()
+                    .map(|(k, _)| k.display_name())
+                    .unwrap_or("Vanilla");
+                let compat_text = match cat.content_type {
+                    ContentType::Mod => {
+                        format!("Лише сумісні: MC {} · {loader_name}", inst.minecraft_version)
+                    }
+                    ContentType::ResourcePack => {
+                        format!("Ресурспаки для MC {}", inst.minecraft_version)
+                    }
+                    ContentType::ShaderPack => {
+                        format!("Шейдери для MC {}", inst.minecraft_version)
+                    }
+                    ContentType::Modpack => String::new(),
+                };
+                target_row = target_row.push(space::horizontal()).push(badge(
+                    compat_text,
+                    if inst.loader.is_some() || cat.content_type != ContentType::Mod {
+                        p.success
+                    } else {
+                        p.warn
+                    },
+                    true,
+                ));
+            }
         }
     }
 
@@ -280,18 +302,43 @@ pub fn view_catalog(app: &App, p: ThemePalette) -> Element<'_, Message> {
             let hit_slug_norm = norm_mod_key(&hit.slug);
             let hit_title_norm = norm_mod_key(&hit.title);
 
-            // 1. Чи встановлено вже у цільовому інстансі (точний збіг або крос-платформений)?
-            let installed_match = active_detail.and_then(|d| {
-                d.mods.iter().find(|m| {
-                    m.project_id.as_deref() == Some(hit.project_id.as_str())
-                        || (!hit_slug_norm.is_empty() && norm_mod_key(&m.display_name) == hit_slug_norm)
-                        || (!hit_title_norm.is_empty() && norm_mod_key(&m.display_name) == hit_title_norm)
-                        || (!hit_slug_norm.is_empty() && norm_mod_key(&m.file_name).starts_with(&hit_slug_norm))
+            // 1. Чи встановлено вже у цільовому інстансі (моди, ресурспаки, шейдери або в цій сесії)?
+            let installed_match = if is_modpack_mode {
+                None
+            } else {
+                active_detail.and_then(|d| {
+                    d.mods.iter().find(|m| {
+                        m.project_id.as_deref() == Some(hit.project_id.as_str())
+                            || (!hit_slug_norm.is_empty() && norm_mod_key(&m.display_name) == hit_slug_norm)
+                            || (!hit_title_norm.is_empty() && norm_mod_key(&m.display_name) == hit_title_norm)
+                            || (!hit_slug_norm.is_empty() && norm_mod_key(&m.file_name).starts_with(&hit_slug_norm))
+                    })
                 })
-            });
+            };
+
+            let asset_installed = !is_modpack_mode
+                && active_detail.is_some_and(|d| {
+                    let check_list = match cat.content_type {
+                        ContentType::ResourcePack => &d.assets.resourcepacks,
+                        ContentType::ShaderPack => &d.assets.shaderpacks,
+                        _ => return false,
+                    };
+                    check_list.iter().any(|f| {
+                        let fn_norm = norm_mod_key(&f.file_name);
+                        (!hit_slug_norm.is_empty() && fn_norm.contains(&hit_slug_norm))
+                            || (!hit_title_norm.is_empty() && fn_norm.contains(&hit_title_norm))
+                    })
+                });
+
+            let is_installing = cat.installing_ids.contains(&hit.project_id);
+            let is_session_installed = cat.installed_session_ids.contains(&hit.project_id);
+            let failed_msg = cat.failed_ids.get(&hit.project_id);
 
             // 2. Якщо в інстансі немає — чи є вже в локальній мод-базі store/mods/?
-            let stored_match = if installed_match.is_none() {
+            let stored_match = if !is_modpack_mode
+                && cat.content_type == ContentType::Mod
+                && installed_match.is_none()
+            {
                 app.mod_library.iter().find(|sm| {
                     sm.metadata.as_ref().is_some_and(|meta| {
                         meta.project_id == hit.project_id
@@ -304,7 +351,71 @@ pub fn view_catalog(app: &App, p: ThemePalette) -> Element<'_, Message> {
                 None
             };
 
-            let install_btn: Element<'_, Message> = if let Some(inst) = target_inst {
+            let anim_dots = match ((app.anim_time * 3.0) as usize) % 3 {
+                0 => ".",
+                1 => "..",
+                _ => "...",
+            };
+
+            let install_btn: Element<'_, Message> = if is_installing {
+                button(
+                    row![
+                        icon(Icon::Refresh, 13.0, p.accent_solid),
+                        text(format!("Встановлення{anim_dots}"))
+                            .font(fonts::UI_SEMIBOLD)
+                            .size(12),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([8, 14])
+                .style(theme::secondary_button_style(p))
+                .into()
+            } else if is_modpack_mode {
+                if is_session_installed {
+                    container(
+                        row![
+                            icon(Icon::Check, 13.5, p.success),
+                            text("Встановлено")
+                                .font(fonts::UI_SEMIBOLD)
+                                .size(12)
+                                .color(p.success),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([7, 13])
+                    .style(theme::pill_badge_style(p.success))
+                    .into()
+                } else if failed_msg.is_some() {
+                    button(
+                        row![
+                            icon(Icon::Refresh, 13.0, p.danger),
+                            text("Повторити").font(fonts::UI_SEMIBOLD).size(12),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([8, 14])
+                    .style(theme::danger_button_style(p))
+                    .on_press(Message::InstallOnlineModpack(
+                        hit.platform,
+                        hit.project_id.clone(),
+                        hit.title.clone(),
+                    ))
+                    .into()
+                } else {
+                    button(text("+ Встановити модпак").font(fonts::UI_SEMIBOLD).size(12))
+                        .padding([8, 15])
+                        .style(theme::primary_button_style(p))
+                        .on_press(Message::InstallOnlineModpack(
+                            hit.platform,
+                            hit.project_id.clone(),
+                            hit.title.clone(),
+                        ))
+                        .into()
+                }
+            } else if let Some(inst) = target_inst {
                 if let Some(m) = installed_match {
                     let same_platform = m.platform == Some(hit.platform);
                     let lbl = if !m.enabled {
@@ -324,6 +435,37 @@ pub fn view_catalog(app: &App, p: ThemePalette) -> Element<'_, Message> {
                     )
                     .padding([7, 13])
                     .style(theme::pill_badge_style(p.success))
+                    .into()
+                } else if asset_installed || is_session_installed {
+                    container(
+                        row![
+                            icon(Icon::Check, 13.5, p.success),
+                            text("Встановлено")
+                                .font(fonts::UI_SEMIBOLD)
+                                .size(12)
+                                .color(p.success),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([7, 13])
+                    .style(theme::pill_badge_style(p.success))
+                    .into()
+                } else if failed_msg.is_some() {
+                    button(
+                        row![
+                            icon(Icon::Refresh, 13.0, p.danger),
+                            text("Повторити").font(fonts::UI_SEMIBOLD).size(12),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([8, 14])
+                    .style(theme::danger_button_style(p))
+                    .on_press(Message::InstallCatalogHit(
+                        hit.platform,
+                        hit.project_id.clone(),
+                    ))
                     .into()
                 } else if let Some(stored) = stored_match {
                     button(
@@ -355,25 +497,68 @@ pub fn view_catalog(app: &App, p: ThemePalette) -> Element<'_, Message> {
                     .into()
             };
 
+            // Іконка проєкту з кешу (#8) або охайний тематичний placeholder
+            let placeholder_icon = match cat.content_type {
+                ContentType::ShaderPack => Icon::Sparkles,
+                ContentType::ResourcePack => Icon::Layers,
+                ContentType::Modpack => Icon::Archive,
+                ContentType::Mod => Icon::Puzzle,
+            };
+            let thumb: Element<'_, Message> = if let Some(handle) = hit
+                .icon_url
+                .as_deref()
+                .and_then(|u| app.cached_catalog_icons.get(u))
+            {
+                container(
+                    image(handle.clone())
+                        .width(46)
+                        .height(46)
+                        .content_fit(ContentFit::Cover),
+                )
+                .width(48)
+                .height(48)
+                .center_x(48)
+                .center_y(48)
+                .style(theme::console_box_style(p))
+                .into()
+            } else {
+                container(icon(placeholder_icon, 20.0, plat_color))
+                    .width(48)
+                    .height(48)
+                    .center_x(48)
+                    .center_y(48)
+                    .style(theme::console_box_style(p))
+                    .into()
+            };
+
+            let mut info_col = column![
+                text(&hit.title)
+                    .font(fonts::UI_SEMIBOLD)
+                    .size(15)
+                    .color(p.text_primary),
+                text(&hit.summary)
+                    .font(fonts::UI_REGULAR)
+                    .size(12)
+                    .color(p.text_secondary),
+                loader_badges,
+            ]
+            .spacing(5)
+            .width(Length::Fill);
+
+            if let Some(err_text) = failed_msg {
+                info_col = info_col.push(
+                    text(err_text)
+                        .font(fonts::UI_REGULAR)
+                        .size(11.5)
+                        .wrapping(text::Wrapping::WordOrGlyph)
+                        .color(p.danger),
+                );
+            }
+
             let card = container(
-                row![
-                    column![
-                        text(&hit.title)
-                            .font(fonts::UI_SEMIBOLD)
-                            .size(15)
-                            .color(p.text_primary),
-                        text(&hit.summary)
-                            .font(fonts::UI_REGULAR)
-                            .size(12)
-                            .color(p.text_secondary),
-                        loader_badges,
-                    ]
-                    .spacing(5)
-                    .width(Length::Fill),
-                    install_btn,
-                ]
-                .spacing(14)
-                .align_y(Alignment::Center),
+                row![thumb, info_col, install_btn]
+                    .spacing(14)
+                    .align_y(Alignment::Center),
             )
             .width(Length::Fill)
             .padding([12, 16])

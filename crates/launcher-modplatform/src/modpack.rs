@@ -224,6 +224,7 @@ async fn import_mrpack(
         s.emit(CoreEvent::TaskStarted {
             task_id,
             title: format!("Імпорт модпаку «{}»", index.name),
+            instance_id: Some(config.id),
         })
         .await;
     }
@@ -366,6 +367,7 @@ async fn import_cf_zip(
         s.emit(CoreEvent::TaskStarted {
             task_id,
             title: format!("Імпорт CurseForge «{}»", manifest.name),
+            instance_id: Some(config.id),
         })
         .await;
     }

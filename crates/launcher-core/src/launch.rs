@@ -560,6 +560,8 @@ impl LaunchService {
         } else {
             tokio::process::Command::new(&built.program)
         };
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         cmd.args(&effective_args)
             .current_dir(&built.game_dir)
             .envs(hook_env.clone())
@@ -743,6 +745,7 @@ fn shell(command: &str) -> tokio::process::Command {
     #[cfg(windows)]
     {
         let mut c = tokio::process::Command::new("cmd");
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         c.arg("/C").arg(command);
         c
     }

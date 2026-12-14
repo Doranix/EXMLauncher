@@ -14,6 +14,7 @@ use image::{ImageFormat, Rgba, RgbaImage};
 use launcher_core::model::SkinModel;
 
 use crate::design::theme::{ThemePalette, with_alpha};
+use crate::state::CharacterMood;
 
 /// Декодована RGBA-текстура скіна (кешується в `App`, щоб не декодувати PNG щокадру).
 #[derive(Debug, Clone)]
@@ -163,6 +164,7 @@ pub fn skin_3d_viewer<'a, Message: 'a>(
     show_overlay: bool,
     show_cape: bool,
     animate: bool,
+    mood: CharacterMood,
     anim_time: f32,
     p: ThemePalette,
 ) -> Element<'a, Message> {
@@ -173,6 +175,7 @@ pub fn skin_3d_viewer<'a, Message: 'a>(
         show_overlay,
         show_cape,
         animate,
+        mood,
         anim_time,
         palette: p,
     })
@@ -188,6 +191,7 @@ struct Skin3dProgram {
     show_overlay: bool,
     show_cape: bool,
     animate: bool,
+    mood: CharacterMood,
     anim_time: f32,
     palette: ThemePalette,
 }
@@ -323,16 +327,112 @@ impl<Message> canvas::Program<Message> for Skin3dProgram {
         });
         frame.fill(&shadow, Color::from_rgba(0.0, 0.0, 0.0, 0.42));
 
-        // Плавне повільне авто-обертання або легка анімація ходьби/дихання
+        // Плавне авто-обертання та кінематика настрою 3D-персонажа (#9)
         let t = self.anim_time;
         let yaw = if self.animate && !state.dragging {
-            state.yaw + (t * 0.45).sin() * 0.25
+            let sway = match self.mood {
+                CharacterMood::Greeting => (t * 0.65).sin() * 0.16,
+                CharacterMood::LaunchReady => -0.22 + (t * 1.1).sin() * 0.14,
+                CharacterMood::Celebration => (t * 1.6).sin() * 0.30,
+                CharacterMood::Idle => (t * 0.45).sin() * 0.25,
+            };
+            state.yaw + sway
         } else {
             state.yaw
         };
         let pitch = state.pitch;
-        let swing = if self.animate { (t * 2.1).sin() * 0.22 } else { 0.0 };
-        let head_bob = if self.animate { (t * 1.4).sin() * 0.06 } else { 0.0 };
+        let (
+            head_bob,
+            head_yaw,
+            right_arm_x,
+            right_arm_y,
+            left_arm_x,
+            left_arm_y,
+            right_leg_x,
+            left_leg_x,
+            body_lift,
+        ) = if !self.animate {
+            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        } else {
+            match self.mood {
+                CharacterMood::Greeting => (
+                    -0.08 + (t * 2.4).sin() * 0.05,
+                    (t * 1.6).sin() * 0.18,
+                    -2.35 + (t * 6.8).sin() * 0.36,
+                    -0.28,
+                    0.12 + (t * 1.8).sin() * 0.06,
+                    0.0,
+                    (t * 1.2).sin() * 0.05,
+                    -(t * 1.2).sin() * 0.05,
+                    -(t * 2.2).sin().abs() * 0.25,
+                ),
+                CharacterMood::LaunchReady => (
+                    -0.06 + (t * 3.4).sin() * 0.04,
+                    0.12 + (t * 1.2).sin() * 0.08,
+                    -1.22 + (t * 3.8).sin() * 0.12,
+                    -0.15,
+                    0.58 + (t * 3.8).cos() * 0.10,
+                    0.12,
+                    -0.36 + (t * 3.8).sin() * 0.08,
+                    0.34 - (t * 3.8).sin() * 0.08,
+                    -(t * 3.8).sin().abs() * 0.65,
+                ),
+                CharacterMood::Celebration => (
+                    -0.12 + (t * 4.2).sin() * 0.07,
+                    (t * 2.2).sin() * 0.22,
+                    -2.45 + (t * 7.2).sin() * 0.28,
+                    -0.22,
+                    -2.45 - (t * 7.2).sin() * 0.28,
+                    0.22,
+                    (t * 5.2).sin() * 0.24,
+                    -(t * 5.2).sin() * 0.24,
+                    -(t * 5.2).sin().abs() * 1.75,
+                ),
+                CharacterMood::Idle => {
+                    let s = (t * 2.1).sin() * 0.22;
+                    (
+                        (t * 1.4).sin() * 0.06,
+                        (t * 0.9).sin() * 0.14,
+                        s,
+                        0.0,
+                        -s,
+                        0.0,
+                        -s * 0.85,
+                        s * 0.85,
+                        0.0,
+                    )
+                }
+            }
+        };
+
+        // Посилена аура під ногами в бойовій або святковій позі
+        if matches!(
+            self.mood,
+            CharacterMood::LaunchReady | CharacterMood::Celebration
+        ) && self.animate
+        {
+            let ring_pulse = 0.55 + 0.45 * (t * 4.5).sin();
+            let aura_r = glow_r * (1.08 + 0.10 * ring_pulse);
+            let aura_ring = CanvasPath::new(|b| {
+                let steps = 36;
+                for i in 0..=steps {
+                    let a = (i as f32 / steps as f32) * std::f32::consts::TAU;
+                    let pt = Point::new(cx + a.cos() * aura_r, shadow_y + a.sin() * aura_r * 0.26);
+                    if i == 0 {
+                        b.move_to(pt);
+                    } else {
+                        b.line_to(pt);
+                    }
+                }
+                b.close();
+            });
+            frame.stroke(
+                &aura_ring,
+                canvas::Stroke::default()
+                    .with_color(with_alpha(self.palette.aurora_primary, 0.32 * ring_pulse))
+                    .with_width(2.0),
+            );
+        }
 
         let tex = &self.skin.img;
         let is_legacy = tex.height() * 2 == tex.width();
@@ -354,10 +454,10 @@ impl<Message> canvas::Program<Message> for Skin3dProgram {
             tex,
             BoxSpec {
                 size: [8.0, 8.0, 8.0],
-                pivot: [0.0, -8.0, 0.0],
+                pivot: [0.0, -8.0 + body_lift, 0.0],
                 offset: [0.0, -4.0, 0.0],
                 rot_x: head_bob,
-                rot_y: if self.animate { (t * 0.9).sin() * 0.14 } else { 0.0 },
+                rot_y: head_yaw,
                 uv: BoxUv::standard(0, 0, 8, 8, 8),
                 is_overlay: false,
                 hd_sub,
@@ -372,10 +472,10 @@ impl<Message> canvas::Program<Message> for Skin3dProgram {
                 tex,
                 BoxSpec {
                     size: [8.9, 8.9, 8.9],
-                    pivot: [0.0, -8.0, 0.0],
+                    pivot: [0.0, -8.0 + body_lift, 0.0],
                     offset: [0.0, -4.0, 0.0],
                     rot_x: head_bob,
-                    rot_y: if self.animate { (t * 0.9).sin() * 0.14 } else { 0.0 },
+                    rot_y: head_yaw,
                     uv: BoxUv::standard(32, 0, 8, 8, 8),
                     is_overlay: true,
                     hd_sub,
@@ -391,7 +491,7 @@ impl<Message> canvas::Program<Message> for Skin3dProgram {
             tex,
             BoxSpec {
                 size: [8.0, 12.0, 4.0],
-                pivot: [0.0, -2.0, 0.0],
+                pivot: [0.0, -2.0 + body_lift, 0.0],
                 offset: [0.0, 0.0, 0.0],
                 rot_x: 0.0,
                 rot_y: 0.0,
@@ -408,7 +508,7 @@ impl<Message> canvas::Program<Message> for Skin3dProgram {
                 tex,
                 BoxSpec {
                     size: [8.6, 12.6, 4.6],
-                    pivot: [0.0, -2.0, 0.0],
+                    pivot: [0.0, -2.0 + body_lift, 0.0],
                     offset: [0.0, 0.0, 0.0],
                     rot_x: 0.0,
                     rot_y: 0.0,
@@ -428,10 +528,10 @@ impl<Message> canvas::Program<Message> for Skin3dProgram {
             tex,
             BoxSpec {
                 size: [arm_w, 12.0, 4.0],
-                pivot: [-arm_x, -7.0, 0.0],
+                pivot: [-arm_x, -7.0 + body_lift, 0.0],
                 offset: [0.0, 5.0, 0.0],
-                rot_x: swing,
-                rot_y: 0.0,
+                rot_x: right_arm_x,
+                rot_y: right_arm_y,
                 uv: BoxUv::standard(40, 16, arm_uv_w, 12, 4),
                 is_overlay: false,
                 hd_sub,
@@ -445,10 +545,10 @@ impl<Message> canvas::Program<Message> for Skin3dProgram {
                 tex,
                 BoxSpec {
                     size: [arm_w + 0.55, 12.55, 4.55],
-                    pivot: [-arm_x, -7.0, 0.0],
+                    pivot: [-arm_x, -7.0 + body_lift, 0.0],
                     offset: [0.0, 5.0, 0.0],
-                    rot_x: swing,
-                    rot_y: 0.0,
+                    rot_x: right_arm_x,
+                    rot_y: right_arm_y,
                     uv: BoxUv::standard(40, 32, arm_uv_w, 12, 4),
                     is_overlay: true,
                     hd_sub,
@@ -469,10 +569,10 @@ impl<Message> canvas::Program<Message> for Skin3dProgram {
             tex,
             BoxSpec {
                 size: [arm_w, 12.0, 4.0],
-                pivot: [arm_x, -7.0, 0.0],
+                pivot: [arm_x, -7.0 + body_lift, 0.0],
                 offset: [0.0, 5.0, 0.0],
-                rot_x: -swing,
-                rot_y: 0.0,
+                rot_x: left_arm_x,
+                rot_y: left_arm_y,
                 uv: left_arm_uv,
                 is_overlay: false,
                 hd_sub,
@@ -486,10 +586,10 @@ impl<Message> canvas::Program<Message> for Skin3dProgram {
                 tex,
                 BoxSpec {
                     size: [arm_w + 0.55, 12.55, 4.55],
-                    pivot: [arm_x, -7.0, 0.0],
+                    pivot: [arm_x, -7.0 + body_lift, 0.0],
                     offset: [0.0, 5.0, 0.0],
-                    rot_x: -swing,
-                    rot_y: 0.0,
+                    rot_x: left_arm_x,
+                    rot_y: left_arm_y,
                     uv: BoxUv::standard(48, 48, arm_uv_w, 12, 4),
                     is_overlay: true,
                     hd_sub,
@@ -505,9 +605,9 @@ impl<Message> canvas::Program<Message> for Skin3dProgram {
             tex,
             BoxSpec {
                 size: [4.0, 12.0, 4.0],
-                pivot: [-2.0, 4.0, 0.0],
+                pivot: [-2.0, 4.0 + body_lift, 0.0],
                 offset: [0.0, 6.0, 0.0],
-                rot_x: -swing * 0.85,
+                rot_x: right_leg_x,
                 rot_y: 0.0,
                 uv: BoxUv::standard(0, 16, 4, 12, 4),
                 is_overlay: false,
@@ -522,9 +622,9 @@ impl<Message> canvas::Program<Message> for Skin3dProgram {
                 tex,
                 BoxSpec {
                     size: [4.55, 12.55, 4.55],
-                    pivot: [-2.0, 4.0, 0.0],
+                    pivot: [-2.0, 4.0 + body_lift, 0.0],
                     offset: [0.0, 6.0, 0.0],
-                    rot_x: -swing * 0.85,
+                    rot_x: right_leg_x,
                     rot_y: 0.0,
                     uv: BoxUv::standard(0, 32, 4, 12, 4),
                     is_overlay: true,
@@ -546,9 +646,9 @@ impl<Message> canvas::Program<Message> for Skin3dProgram {
             tex,
             BoxSpec {
                 size: [4.0, 12.0, 4.0],
-                pivot: [2.0, 4.0, 0.0],
+                pivot: [2.0, 4.0 + body_lift, 0.0],
                 offset: [0.0, 6.0, 0.0],
-                rot_x: swing * 0.85,
+                rot_x: left_leg_x,
                 rot_y: 0.0,
                 uv: left_leg_uv,
                 is_overlay: false,
@@ -563,9 +663,9 @@ impl<Message> canvas::Program<Message> for Skin3dProgram {
                 tex,
                 BoxSpec {
                     size: [4.55, 12.55, 4.55],
-                    pivot: [2.0, 4.0, 0.0],
+                    pivot: [2.0, 4.0 + body_lift, 0.0],
                     offset: [0.0, 6.0, 0.0],
-                    rot_x: swing * 0.85,
+                    rot_x: left_leg_x,
                     rot_y: 0.0,
                     uv: BoxUv::standard(0, 48, 4, 12, 4),
                     is_overlay: true,

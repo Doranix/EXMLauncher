@@ -3,10 +3,12 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -19,8 +21,8 @@ use launcher_core::error::{CoreError, CoreResult};
 use launcher_core::fs::safe_join;
 use launcher_core::instance::InstanceManager;
 use launcher_core::model::{
-    AccessMode, FriendCode, FriendNode, InstanceId, NodeId, OpenWorld, OpenWorldKind,
-    PresenceStatus, WorldSessionId,
+    AccessMode, FriendCode, FriendNode, FriendshipState, InstanceId, NodeId, OpenWorld,
+    OpenWorldKind, PresenceStatus, WorldSessionId,
 };
 use launcher_core::runtime::EventSink;
 
@@ -44,6 +46,9 @@ pub struct HostedSession {
     pub world: OpenWorld,
     pub invite_code: String,
     pub tunnel_port: u16,
+    pub lan_port: u16,
+    pub manifest_path: PathBuf,
+    pub game_dir: PathBuf,
     pub cancel: CancellationToken,
 }
 
@@ -97,6 +102,7 @@ pub async fn start_host_tunnel(
         node_id: identity.node_id.clone(),
         host_name: identity.display_name.clone(),
         endpoint,
+        iroh_public_key: Some(URL_SAFE_NO_PAD.encode(identity.public_key)),
         session_id,
         world_name: cfg.name,
         minecraft_version: mc_version,
@@ -106,6 +112,8 @@ pub async fn start_host_tunnel(
 
     let cancel = CancellationToken::new();
     let cancel_bg = cancel.clone();
+    let manifest_bg = manifest_path.clone();
+    let game_dir_bg = game_dir.clone();
 
     tokio::spawn(async move {
         loop {
@@ -113,8 +121,8 @@ pub async fn start_host_tunnel(
                 _ = cancel_bg.cancelled() => break,
                 res = listener.accept() => {
                     let Ok((stream, _addr)) = res else { break; };
-                    let mp = manifest_path.clone();
-                    let gd = game_dir.clone();
+                    let mp = manifest_bg.clone();
+                    let gd = game_dir_bg.clone();
                     tokio::spawn(async move {
                         let _ = handle_tunnel_peer(stream, lan_port, &mp, &gd).await;
                     });
@@ -127,6 +135,9 @@ pub async fn start_host_tunnel(
         world,
         invite_code,
         tunnel_port,
+        lan_port,
+        manifest_path,
+        game_dir,
         cancel,
     })
 }
@@ -331,6 +342,7 @@ pub fn spawn_lan_discovery(
                     display_name: format!("{} (LAN)", beacon.display_name),
                     friend_code: beacon.friend_code,
                     public_key: beacon.public_key,
+                    relation: FriendshipState::Accepted,
                     added_at: Utc::now(),
                     presence,
                     open_world: beacon.open_world,

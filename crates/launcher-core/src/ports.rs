@@ -89,6 +89,24 @@ pub trait ModPlatformPort: Send + Sync {
         Ok(())
     }
 
+    /// Підключити спільний `TaskRegistry`, щоб кнопка «Скасувати» та `DeleteInstance` реально переривали завантаження.
+    async fn attach_tasks(&self, _tasks: crate::task::TaskRegistry) -> CoreResult<()> {
+        Ok(())
+    }
+
+    /// Встановити онлайн-модпак із Каталогу (Modrinth / CurseForge / FTB), автоматично створивши інстанс.
+    async fn install_online_modpack(
+        &self,
+        _platform: ContentPlatform,
+        _project_id: String,
+        _version_id: Option<String>,
+        _title: Option<String>,
+    ) -> CoreResult<InstanceId> {
+        Err(crate::error::CoreError::NotImplemented(
+            "install_online_modpack",
+        ))
+    }
+
     /// Перевірити доступні оновлення модів інстансу через Modrinth bulk API.
     async fn check_mod_updates(
         &self,
@@ -178,6 +196,18 @@ pub trait ModSyncPort: Send + Sync {
 pub trait SocialNetPort: Send + Sync {
     async fn add_friend(&self, code: FriendCode) -> CoreResult<()>;
 
+    async fn accept_friend_request(&self, _node_id: NodeId) -> CoreResult<()> {
+        Ok(())
+    }
+
+    async fn reject_friend_request(&self, _node_id: NodeId) -> CoreResult<()> {
+        Ok(())
+    }
+
+    async fn set_display_name(&self, _name: String) -> CoreResult<()> {
+        Ok(())
+    }
+
     async fn remove_friend(&self, node_id: NodeId) -> CoreResult<()>;
 
     async fn host_world(
@@ -195,6 +225,17 @@ pub trait SocialNetPort: Send + Sync {
         session_id: WorldSessionId,
         instance_id: Option<InstanceId>,
     ) -> CoreResult<()>;
+
+    /// Відкрити глобальний P2P/Relay тунель до світу друга й повернути `(local_port, host_name)`.
+    async fn join_friend_world_tunnel(
+        &self,
+        _friend: NodeId,
+        _session_id: WorldSessionId,
+    ) -> CoreResult<(u16, String)> {
+        Err(crate::error::CoreError::NotImplemented(
+            "join_friend_world_tunnel",
+        ))
+    }
 
     async fn get_identity_and_friends(
         &self,

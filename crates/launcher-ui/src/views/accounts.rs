@@ -16,7 +16,7 @@ use crate::design::icons::{Icon, icon};
 use crate::design::skin3d::skin_3d_viewer;
 use crate::design::theme::{self, ThemePalette};
 use crate::design::widgets::{hairline, status_dot, with_tooltip};
-use crate::state::{Message, WardrobeTab};
+use crate::state::{AccountLoginTab, CharacterMood, Message, WardrobeTab};
 use crate::views::{badge, instance_monogram};
 
 pub fn view_accounts(app: &App, p: ThemePalette) -> Element<'_, Message> {
@@ -157,98 +157,252 @@ pub fn view_accounts(app: &App, p: ThemePalette) -> Element<'_, Message> {
             .style(theme::card_style(p))
     };
 
-    let offline_box = container(
-        column![
-            row![
-                icon(Icon::Plus, 15.0, p.accent_solid),
-                text("Новий офлайн-профіль")
-                    .font(fonts::UI_SEMIBOLD)
-                    .size(14.5)
-                    .color(p.text_primary),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-            text("Нік від 3 до 16 символів: латинські літери, цифри або «_».")
-                .font(fonts::UI_REGULAR)
-                .size(11.5)
-                .color(p.text_secondary),
-            row![
-                text_input("Steve_UA", &app.account_forms.offline_username)
-                    .font(fonts::MONO)
-                    .size(13)
-                    .padding([8, 12])
-                    .style(theme::input_style(p))
-                    .on_input(Message::OfflineUsernameChanged)
-                    .on_submit(Message::SubmitAddOfflineAccount),
-                button(text("Додати").font(fonts::UI_SEMIBOLD).size(13))
-                    .padding([8, 16])
-                    .style(theme::primary_button_style(p))
-                    .on_press(Message::SubmitAddOfflineAccount),
-            ]
-            .spacing(8),
-        ]
-        .spacing(8),
-    )
-    .width(Length::Fill)
-    .padding(14)
-    .style(theme::card_style(p));
+    // ── Оновлена картка додавання акаунта з чіткими вкладками Ely.by | Офлайн | Свій сервер (#6) ──
+    let tab = app.account_forms.login_tab;
+    let login_tabs = row![
+        button(text("Ely.by").font(fonts::UI_SEMIBOLD).size(12))
+            .padding([6, 14])
+            .style(theme::pill_button_style(p, tab == AccountLoginTab::ElyBy))
+            .on_press(Message::AccountLoginTabSelected(AccountLoginTab::ElyBy)),
+        button(text("Офлайн").font(fonts::UI_SEMIBOLD).size(12))
+            .padding([6, 14])
+            .style(theme::pill_button_style(p, tab == AccountLoginTab::Offline))
+            .on_press(Message::AccountLoginTabSelected(AccountLoginTab::Offline)),
+        button(text("Свій сервер (Authlib)").font(fonts::UI_SEMIBOLD).size(12))
+            .padding([6, 14])
+            .style(theme::pill_button_style(
+                p,
+                tab == AccountLoginTab::CustomAuthlib,
+            ))
+            .on_press(Message::AccountLoginTabSelected(
+                AccountLoginTab::CustomAuthlib,
+            )),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
 
-    let authlib_box = container(
+    let submit_label = if app.account_forms.auth_submitting {
+        "Вхід…"
+    } else if tab == AccountLoginTab::ElyBy {
+        "Увійти через Ely.by"
+    } else {
+        "Увійти"
+    };
+
+    let mut form_body = column![].spacing(9);
+
+    match tab {
+        AccountLoginTab::ElyBy => {
+            form_body = form_body
+                .push(
+                    text("Вхід у ваш акаунт Ely.by — скіни, плащі та перевірка ніку підтягнуться автоматично.")
+                        .font(fonts::UI_REGULAR)
+                        .size(12)
+                        .color(p.text_secondary),
+                )
+                .push(
+                    column![
+                        text("Email або нікнейм від Ely.by")
+                            .font(fonts::UI_SEMIBOLD)
+                            .size(11.5)
+                            .color(p.text_secondary),
+                        text_input(
+                            "наприклад: player@gmail.com або Steve_UA",
+                            &app.account_forms.authlib_username,
+                        )
+                        .size(13)
+                        .padding([8, 12])
+                        .style(theme::input_style(p))
+                        .on_input(Message::AuthlibUsernameChanged),
+                    ]
+                    .spacing(4),
+                )
+                .push(
+                    column![
+                        text("Пароль від акаунта Ely.by")
+                            .font(fonts::UI_SEMIBOLD)
+                            .size(11.5)
+                            .color(p.text_secondary),
+                        text_input("••••••••", &app.account_forms.authlib_password)
+                            .secure(true)
+                            .size(13)
+                            .padding([8, 12])
+                            .style(theme::input_style(p))
+                            .on_input(Message::AuthlibPasswordChanged)
+                            .on_submit(Message::SubmitAddAuthlibAccount),
+                    ]
+                    .spacing(4),
+                )
+                .push(
+                    text("Підказка: якщо у вас на Ely.by увімкнено двофакторний захист (2FA), додайте 6-значний код в кінці пароля через двокрапку (пароль:123456).")
+                        .font(fonts::UI_REGULAR)
+                        .size(11)
+                        .wrapping(text::Wrapping::WordOrGlyph)
+                        .color(p.text_dim),
+                );
+
+            if let Some(ref err) = app.account_forms.auth_error {
+                form_body = form_body.push(
+                    container(
+                        row![
+                            icon(Icon::Alert, 14.0, p.danger),
+                            text(err)
+                                .font(fonts::UI_REGULAR)
+                                .size(11.5)
+                                .wrapping(text::Wrapping::WordOrGlyph)
+                                .color(p.danger),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                    .width(Length::Fill)
+                    .padding([8, 10])
+                    .style(theme::toast_style(p, p.danger)),
+                );
+            }
+
+            let mut enter_btn = button(text(submit_label).font(fonts::UI_SEMIBOLD).size(13))
+                .padding([8, 18])
+                .style(theme::primary_button_style(p));
+            if !app.account_forms.auth_submitting {
+                enter_btn = enter_btn.on_press(Message::SubmitAddAuthlibAccount);
+            }
+
+            form_body = form_body.push(
+                row![
+                    button(text("Немає акаунта? Реєстрація ↗").size(11.5))
+                        .padding([7, 11])
+                        .style(theme::ghost_button_style(p))
+                        .on_press(Message::OpenExternalUrl(
+                            "https://account.ely.by/register".to_owned(),
+                        )),
+                    space::horizontal(),
+                    enter_btn,
+                ]
+                .align_y(Alignment::Center),
+            );
+        }
+        AccountLoginTab::Offline => {
+            form_body = form_body
+                .push(
+                    text("Швидка офлайн-гра без пароля: нік від 3 до 16 символів (латинські літери, цифри або «_»).")
+                        .font(fonts::UI_REGULAR)
+                        .size(12)
+                        .color(p.text_secondary),
+                )
+                .push(
+                    row![
+                        text_input("Steve_UA", &app.account_forms.offline_username)
+                            .font(fonts::MONO)
+                            .size(13)
+                            .padding([8, 12])
+                            .style(theme::input_style(p))
+                            .on_input(Message::OfflineUsernameChanged)
+                            .on_submit(Message::SubmitAddOfflineAccount),
+                        button(text("Додати профіль").font(fonts::UI_SEMIBOLD).size(13))
+                            .padding([8, 18])
+                            .style(theme::primary_button_style(p))
+                            .on_press(Message::SubmitAddOfflineAccount),
+                    ]
+                    .spacing(8),
+                );
+        }
+        AccountLoginTab::CustomAuthlib => {
+            form_body = form_body
+                .push(
+                    text("Вхід через довільний Yggdrasil / authlib-injector сервер (LittleSkin, власний проєкт тощо).")
+                        .font(fonts::UI_REGULAR)
+                        .size(12)
+                        .color(p.text_secondary),
+                )
+                .push(
+                    column![
+                        text("Адреса сервера (URL)")
+                            .font(fonts::UI_SEMIBOLD)
+                            .size(11.5)
+                            .color(p.text_secondary),
+                        text_input("https://littleskin.cn/api/yggdrasil", &app.account_forms.authlib_url)
+                            .font(fonts::MONO)
+                            .size(12.5)
+                            .padding([8, 12])
+                            .style(theme::input_style(p))
+                            .on_input(Message::AuthlibUrlChanged),
+                    ]
+                    .spacing(4),
+                )
+                .push(
+                    row![
+                        text_input("Логін або Email", &app.account_forms.authlib_username)
+                            .size(12.5)
+                            .padding([8, 12])
+                            .style(theme::input_style(p))
+                            .on_input(Message::AuthlibUsernameChanged),
+                        text_input("Пароль", &app.account_forms.authlib_password)
+                            .secure(true)
+                            .size(12.5)
+                            .padding([8, 12])
+                            .style(theme::input_style(p))
+                            .on_input(Message::AuthlibPasswordChanged)
+                            .on_submit(Message::SubmitAddAuthlibAccount),
+                    ]
+                    .spacing(8),
+                );
+
+            if let Some(ref err) = app.account_forms.auth_error {
+                form_body = form_body.push(
+                    container(
+                        row![
+                            icon(Icon::Alert, 14.0, p.danger),
+                            text(err)
+                                .font(fonts::UI_REGULAR)
+                                .size(11.5)
+                                .wrapping(text::Wrapping::WordOrGlyph)
+                                .color(p.danger),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                    .width(Length::Fill)
+                    .padding([8, 10])
+                    .style(theme::toast_style(p, p.danger)),
+                );
+            }
+
+            let mut enter_btn = button(text(submit_label).font(fonts::UI_SEMIBOLD).size(13))
+                .padding([8, 18])
+                .style(theme::primary_button_style(p));
+            if !app.account_forms.auth_submitting {
+                enter_btn = enter_btn.on_press(Message::SubmitAddAuthlibAccount);
+            }
+
+            form_body = form_body.push(
+                row![space::horizontal(), enter_btn].align_y(Alignment::Center),
+            );
+        }
+    }
+
+    let add_account_box = container(
         column![
             row![
                 icon(Icon::Sparkles, 15.0, p.accent_solid),
-                text("Ely.by / Зовнішній сервер акаунтів")
+                text("Додати акаунт")
                     .font(fonts::UI_SEMIBOLD)
-                    .size(14.5)
+                    .size(15)
                     .color(p.text_primary),
-                space::horizontal(),
-                button(text("Пресет: Ely.by").font(fonts::MONO).size(11))
-                    .padding([4, 10])
-                    .style(theme::pill_button_style(
-                        p,
-                        app.account_forms.authlib_url.contains("ely.by"),
-                    ))
-                    .on_press(Message::AuthlibPresetElyBy),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
-            text("Підтримка скінів та перевірки ніків — усе необхідне завантажиться й налаштується автоматично.")
-                .font(fonts::UI_REGULAR)
-                .size(11.5)
-                .color(p.text_secondary),
-            row![
-                text_input("ely.by", &app.account_forms.authlib_url)
-                    .font(fonts::MONO)
-                    .size(12)
-                    .padding([7, 10])
-                    .style(theme::input_style(p))
-                    .on_input(Message::AuthlibUrlChanged),
-                text_input("Логін / Email", &app.account_forms.authlib_username)
-                    .size(12)
-                    .padding([7, 10])
-                    .style(theme::input_style(p))
-                    .on_input(Message::AuthlibUsernameChanged),
-                text_input("Пароль", &app.account_forms.authlib_password)
-                    .secure(true)
-                    .size(12)
-                    .padding([7, 10])
-                    .style(theme::input_style(p))
-                    .on_input(Message::AuthlibPasswordChanged)
-                    .on_submit(Message::SubmitAddAuthlibAccount),
-                button(text("Увійти").font(fonts::UI_SEMIBOLD).size(12))
-                    .padding([7, 14])
-                    .style(theme::primary_button_style(p))
-                    .on_press(Message::SubmitAddAuthlibAccount),
-            ]
-            .spacing(7),
+            login_tabs,
+            hairline(p),
+            form_body,
         ]
-        .spacing(8),
+        .spacing(10),
     )
     .width(Length::Fill)
-    .padding(14)
+    .padding(16)
     .style(theme::card_style(p));
 
-    let left_col = column![accounts_box, offline_box, authlib_box]
+    let left_col = column![accounts_box, add_account_box]
         .spacing(12)
         .width(Length::FillPortion(6));
 
@@ -303,6 +457,7 @@ pub fn view_accounts(app: &App, p: ThemePalette) -> Element<'_, Message> {
         app.wardrobe_ui.show_overlay,
         app.wardrobe_ui.show_cape,
         app.wardrobe_ui.animate,
+        app.anim.mood,
         app.anim_time,
         p,
     );
@@ -390,6 +545,20 @@ pub fn view_accounts(app: &App, p: ThemePalette) -> Element<'_, Message> {
                     .padding([5, 10])
                     .style(theme::pill_button_style(p, app.wardrobe_ui.show_cape))
                     .on_press(Message::WardrobeToggleCape),
+                button(text("Привіт").size(11))
+                    .padding([5, 9])
+                    .style(theme::pill_button_style(
+                        p,
+                        app.anim.mood == CharacterMood::Greeting,
+                    ))
+                    .on_press(Message::TriggerCharacterMood(CharacterMood::Greeting)),
+                button(text("У бій").size(11))
+                    .padding([5, 9])
+                    .style(theme::pill_button_style(
+                        p,
+                        app.anim.mood == CharacterMood::LaunchReady,
+                    ))
+                    .on_press(Message::TriggerCharacterMood(CharacterMood::LaunchReady)),
                 button(text("Рух").size(11))
                     .padding([5, 10])
                     .style(theme::pill_button_style(p, app.wardrobe_ui.animate))

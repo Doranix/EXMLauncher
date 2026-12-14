@@ -241,6 +241,7 @@ pub async fn install_ftb_pack(
         s.emit(CoreEvent::TaskStarted {
             task_id,
             title: format!("Встановлення FTB «{}»", detail.name),
+            instance_id: Some(cfg.id),
         })
         .await;
     }
@@ -422,6 +423,7 @@ pub async fn install_github_release(
         s.emit(CoreEvent::TaskStarted {
             task_id,
             title: format!("GitHub: {repo_full_name} ({})", release.tag_name),
+            instance_id: Some(instance_id),
         })
         .await;
     }
@@ -644,6 +646,7 @@ pub async fn install_hangar_plugin(
         s.emit(CoreEvent::TaskStarted {
             task_id,
             title: format!("Hangar: {slug} {}", ver.name),
+            instance_id: Some(instance_id),
         })
         .await;
     }
@@ -783,6 +786,7 @@ pub async fn import_packwiz_url(
         s.emit(CoreEvent::TaskStarted {
             task_id,
             title: format!("Імпорт Packwiz «{name}»"),
+            instance_id: Some(cfg.id),
         })
         .await;
     }

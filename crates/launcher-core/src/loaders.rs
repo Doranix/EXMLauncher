@@ -667,7 +667,10 @@ async fn run_installer_processor(
         resolved_args.push(expand_processor_arg(arg, data, libraries, extract_dir)?);
     }
 
-    let output = tokio::process::Command::new(java_path)
+    let mut cmd = tokio::process::Command::new(java_path);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let output = cmd
         .arg("-cp")
         .arg(&cp)
         .arg(&main_class)

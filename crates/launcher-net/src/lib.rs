@@ -5,6 +5,7 @@
 
 pub mod identity;
 pub mod mod_sync;
+pub mod p2p;
 pub mod server_mgr;
 pub mod social;
 
@@ -20,8 +21,8 @@ use tokio::sync::{Mutex, RwLock};
 use launcher_core::contract::CoreEvent;
 use launcher_core::error::{CoreError, CoreResult};
 use launcher_core::model::{
-    AccessMode, FriendCode, FriendNode, InstanceId, NodeId, OpenWorld, ServerConfig, ServerId,
-    SyncManifest, SyncPlan, SyncPlanId, WorldSessionId,
+    AccessMode, FriendCode, FriendNode, FriendshipState, InstanceId, NodeId, OpenWorld,
+    PresenceStatus, ServerConfig, ServerId, SyncManifest, SyncPlan, SyncPlanId, WorldSessionId,
 };
 use launcher_core::net_job::build_http_client;
 use launcher_core::paths::AppPaths;
@@ -30,12 +31,13 @@ use launcher_core::runtime::EventSink;
 
 use crate::identity::{
     InviteToken, LocalIdentity, friend_from_code, load_friends, load_or_create_identity,
-    save_friends,
+    save_friends, save_identity,
 };
 use crate::mod_sync::{
     compute_sync_diff, execute_sync_plan, fetch_manifest_from_host, generate_sync_manifest,
     rollback_sync,
 };
+use crate::p2p::{GlobalP2pNode, SocialPacket};
 use crate::server_mgr::{RunningServer, create_server_from_instance, list_servers, start_server};
 use crate::social::{HostedSession, spawn_lan_discovery, start_host_tunnel, start_local_tunnel_forward};
 
@@ -158,12 +160,13 @@ impl ModSyncPort for ModSyncService {
     }
 }
 
-/// Повна реалізація [`SocialNetPort`] (Фаза 4).
+/// Повна реалізація [`SocialNetPort`] (Фаза 4 + Глобальний P2P/Relay `iroh`).
 pub struct SocialNetService {
     hub: NetHub,
     identity: Arc<RwLock<Option<LocalIdentity>>>,
     friends: Arc<RwLock<Vec<FriendNode>>>,
     hosted: Arc<RwLock<HashMap<WorldSessionId, HostedSession>>>,
+    p2p: Arc<RwLock<Option<GlobalP2pNode>>>,
     discovery_started: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -185,6 +188,7 @@ impl SocialNetService {
             identity: Arc::new(RwLock::new(None)),
             friends: Arc::new(RwLock::new(Vec::new())),
             hosted: Arc::new(RwLock::new(HashMap::new())),
+            p2p: Arc::new(RwLock::new(None)),
             discovery_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
@@ -200,6 +204,40 @@ impl SocialNetService {
         Ok(id)
     }
 
+    async fn ensure_p2p(&self) -> Option<GlobalP2pNode> {
+        if let Some(node) = self.p2p.read().await.clone() {
+            return Some(node);
+        }
+        let ident = self.ensure_loaded().await.ok()?;
+        match GlobalP2pNode::bind(&ident).await {
+            Ok(node) => {
+                *self.p2p.write().await = Some(node.clone());
+                if let Some(sink) = self.hub.sink.read().await.clone() {
+                    let ff = self.hub.paths.data_dir.join("friends.json");
+                    node.spawn_accept_loop(
+                        Arc::clone(&self.identity),
+                        Arc::clone(&self.friends),
+                        Arc::clone(&self.hosted),
+                        ff.clone(),
+                        sink.clone(),
+                    );
+                    node.spawn_sync_loop(
+                        Arc::clone(&self.identity),
+                        Arc::clone(&self.friends),
+                        Arc::clone(&self.hosted),
+                        ff,
+                        sink,
+                    );
+                }
+                Some(node)
+            }
+            Err(err) => {
+                tracing::warn!(%err, "launcher-net: глобальний P2P недоступний, залишаємось у LAN-режимі");
+                None
+            }
+        }
+    }
+
     async fn emit_friends(&self) {
         if let Some(sink) = self.hub.sink.read().await.clone() {
             let friends = self.friends.read().await.clone();
@@ -211,25 +249,181 @@ impl SocialNetService {
 #[async_trait]
 impl SocialNetPort for SocialNetService {
     async fn add_friend(&self, code: FriendCode) -> CoreResult<()> {
-        let _ = self.ensure_loaded().await?;
-        let node = friend_from_code(code)?;
-        let mut list = self.friends.write().await;
-        if !list.iter().any(|f| f.friend_code == node.friend_code) {
-            list.push(node);
+        let local = self.ensure_loaded().await?;
+        let mut node = friend_from_code(code)?;
+        if node.public_key == local.public_key {
+            return Err(CoreError::InvalidConfig(
+                "Не можна додати власний Friend Code у друзі.".into(),
+            ));
+        }
+
+        let target_pub = node.public_key;
+        let target_id = node.node_id.clone();
+        let target_name = node.display_name.clone();
+        let mut auto_accept = false;
+
+        {
+            let mut list = self.friends.write().await;
+            if let Some(existing) = list
+                .iter_mut()
+                .find(|f| f.node_id == target_id || f.public_key == target_pub)
+            {
+                match existing.relation {
+                    FriendshipState::Accepted => {
+                        return Err(CoreError::InvalidConfig(
+                            "Цей гравець уже у вашому списку друзів.".into(),
+                        ));
+                    }
+                    FriendshipState::IncomingPending => {
+                        existing.relation = FriendshipState::Accepted;
+                        existing.presence = PresenceStatus::Online;
+                        auto_accept = true;
+                    }
+                    FriendshipState::OutgoingPending => {}
+                }
+            } else {
+                node.relation = FriendshipState::OutgoingPending;
+                list.push(node);
+            }
             save_friends(&self.hub.paths.data_dir.join("friends.json"), &list).await?;
         }
-        drop(list);
         self.emit_friends().await;
+
+        // Надсилаємо реальний криптографічно підписаний запит (або підтвердження) через глобальну P2P-мережу iroh!
+        let mut delivered_online = false;
+        if let Some(p2p) = self.ensure_p2p().await {
+            let pkt = if auto_accept {
+                SocialPacket::FriendAccept {
+                    display_name: local.display_name.clone(),
+                    friend_code: local.friend_code.clone(),
+                }
+            } else {
+                SocialPacket::FriendRequest {
+                    display_name: local.display_name.clone(),
+                    friend_code: local.friend_code.clone(),
+                }
+            };
+            if let Ok(resp) = p2p.send_control(&target_pub, &pkt).await {
+                delivered_online = true;
+                if let Some(SocialPacket::FriendAccept {
+                    display_name,
+                    friend_code,
+                }) = resp
+                {
+                    let mut list = self.friends.write().await;
+                    if let Some(f) = list.iter_mut().find(|f| f.node_id == target_id) {
+                        f.relation = FriendshipState::Accepted;
+                        if !display_name.trim().is_empty() {
+                            f.display_name = display_name;
+                        }
+                        f.friend_code = friend_code;
+                        f.presence = PresenceStatus::Online;
+                        f.last_seen = Some(chrono::Utc::now());
+                    }
+                    let _ = save_friends(&self.hub.paths.data_dir.join("friends.json"), &list).await;
+                    drop(list);
+                    self.emit_friends().await;
+                }
+            }
+        }
+
+        if let Some(sink) = self.hub.sink.read().await.clone() {
+            sink.emit(CoreEvent::FriendRequestSent {
+                display_name: target_name,
+                delivered_online,
+            })
+            .await;
+        }
+        Ok(())
+    }
+
+    async fn accept_friend_request(&self, node_id: NodeId) -> CoreResult<()> {
+        let local = self.ensure_loaded().await?;
+        let target_pub = {
+            let mut list = self.friends.write().await;
+            let Some(f) = list.iter_mut().find(|f| f.node_id == node_id) else {
+                return Err(CoreError::NotFound("Запит у друзі не знайдено".into()));
+            };
+            f.relation = FriendshipState::Accepted;
+            f.presence = PresenceStatus::Online;
+            f.last_seen = Some(chrono::Utc::now());
+            let pk = f.public_key;
+            save_friends(&self.hub.paths.data_dir.join("friends.json"), &list).await?;
+            pk
+        };
+        self.emit_friends().await;
+
+        if let Some(p2p) = self.ensure_p2p().await {
+            let pkt = SocialPacket::FriendAccept {
+                display_name: local.display_name,
+                friend_code: local.friend_code,
+            };
+            tokio::spawn(async move {
+                let _ = p2p.send_control(&target_pub, &pkt).await;
+            });
+        }
+        Ok(())
+    }
+
+    async fn reject_friend_request(&self, node_id: NodeId) -> CoreResult<()> {
+        let _ = self.ensure_loaded().await?;
+        let target_pub = {
+            let mut list = self.friends.write().await;
+            let pk = list
+                .iter()
+                .find(|f| f.node_id == node_id)
+                .map(|f| f.public_key);
+            list.retain(|f| f.node_id != node_id);
+            save_friends(&self.hub.paths.data_dir.join("friends.json"), &list).await?;
+            pk
+        };
+        self.emit_friends().await;
+
+        if let Some(pk) = target_pub
+            && let Some(p2p) = self.ensure_p2p().await
+        {
+            tokio::spawn(async move {
+                let _ = p2p.send_control(&pk, &SocialPacket::FriendReject).await;
+            });
+        }
+        Ok(())
+    }
+
+    async fn set_display_name(&self, name: String) -> CoreResult<()> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let mut ident = self.ensure_loaded().await?;
+        if ident.display_name != trimmed {
+            ident.display_name = trimmed.to_owned();
+            *self.identity.write().await = Some(ident.clone());
+            let _ = save_identity(&self.hub.paths.data_dir.join("identity.json"), &ident).await;
+        }
         Ok(())
     }
 
     async fn remove_friend(&self, node_id: NodeId) -> CoreResult<()> {
         let _ = self.ensure_loaded().await?;
-        let mut list = self.friends.write().await;
-        list.retain(|f| f.node_id != node_id);
-        save_friends(&self.hub.paths.data_dir.join("friends.json"), &list).await?;
-        drop(list);
+        let target_pub = {
+            let mut list = self.friends.write().await;
+            let pk = list
+                .iter()
+                .find(|f| f.node_id == node_id)
+                .map(|f| f.public_key);
+            list.retain(|f| f.node_id != node_id);
+            save_friends(&self.hub.paths.data_dir.join("friends.json"), &list).await?;
+            pk
+        };
         self.emit_friends().await;
+
+        if let Some(pk) = target_pub
+            && let Some(p2p) = self.ensure_p2p().await
+        {
+            tokio::spawn(async move {
+                let _ = p2p.send_control(&pk, &SocialPacket::FriendRemove).await;
+            });
+        }
         Ok(())
     }
 
@@ -240,6 +434,7 @@ impl SocialNetPort for SocialNetService {
         access: AccessMode,
     ) -> CoreResult<OpenWorld> {
         let ident = self.ensure_loaded().await?;
+        let _ = self.ensure_p2p().await;
         let session = start_host_tunnel(
             &self.hub.paths.instances_dir(),
             instance_id,
@@ -273,9 +468,53 @@ impl SocialNetPort for SocialNetService {
     async fn join_friend_world(
         &self,
         friend: NodeId,
-        _session_id: WorldSessionId,
+        session_id: WorldSessionId,
         _instance_id: Option<InstanceId>,
     ) -> CoreResult<()> {
+        let (local_port, host_name) = self.join_friend_world_tunnel(friend, session_id).await?;
+        if let Some(sink) = self.hub.sink.read().await.clone() {
+            sink.emit(CoreEvent::TunnelReady {
+                local_port,
+                host_name,
+            })
+            .await;
+        }
+        Ok(())
+    }
+
+    async fn join_friend_world_tunnel(
+        &self,
+        friend: NodeId,
+        session_id: WorldSessionId,
+    ) -> CoreResult<(u16, String)> {
+        let friend_entry = self
+            .friends
+            .read()
+            .await
+            .iter()
+            .find(|f| f.node_id == friend)
+            .cloned();
+        let host_name = friend_entry
+            .as_ref()
+            .map(|f| {
+                f.open_world
+                    .as_ref()
+                    .map(|w| format!("{} ({})", w.world_name, f.display_name))
+                    .unwrap_or_else(|| f.display_name.clone())
+            })
+            .unwrap_or_else(|| "Світ друга".into());
+
+        // 1. Глобальний P2P/Relay тунель через `iroh` (працює через інтернет і NAT!)
+        if let Some(ref f) = friend_entry
+            && let Some(p2p) = self.ensure_p2p().await
+            && let Ok(local_port) = p2p
+                .start_local_forward_to_peer(f.public_key, Some(session_id))
+                .await
+        {
+            return Ok((local_port, host_name));
+        }
+
+        // 2. Фолбек: локальна LAN TCP-адреса
         let endpoint = self
             .hub
             .peer_endpoints
@@ -285,18 +524,12 @@ impl SocialNetPort for SocialNetService {
             .cloned()
             .ok_or_else(|| {
                 CoreError::TunnelFailed(
-                    "невідома мережева адреса друга — попросіть код запрошення EXM-JOIN-…".into(),
+                    "Не вдалося підключитися до світу друга. Перевірте, чи друг онлайн і чи відкрив світ."
+                        .into(),
                 )
             })?;
         let local_port = start_local_tunnel_forward(endpoint).await?;
-        if let Some(sink) = self.hub.sink.read().await.clone() {
-            sink.emit(CoreEvent::TunnelReady {
-                local_port,
-                host_name: "Світ друга".into(),
-            })
-            .await;
-        }
-        Ok(())
+        Ok((local_port, host_name))
     }
 
     async fn get_identity_and_friends(&self) -> CoreResult<(FriendCode, Vec<FriendNode>)> {
@@ -311,7 +544,19 @@ impl SocialNetPort for SocialNetService {
             .peer_endpoints
             .write()
             .await
-            .insert(token.node_id, token.endpoint.clone());
+            .insert(token.node_id.clone(), token.endpoint.clone());
+
+        // 1. Спочатку пробуємо глобальний `iroh` P2P/Relay тунель!
+        if let Some(pub_key) = token.iroh_key_bytes()
+            && let Some(p2p) = self.ensure_p2p().await
+            && let Ok(local_port) = p2p
+                .start_local_forward_to_peer(pub_key, Some(token.session_id))
+                .await
+        {
+            return Ok((local_port, token.world_name));
+        }
+
+        // 2. Фолбек на прямий LAN TCP
         let local_port = start_local_tunnel_forward(token.endpoint).await?;
         Ok((local_port, token.world_name))
     }
@@ -328,8 +573,35 @@ impl SocialNetPort for SocialNetService {
                 Arc::clone(&self.hosted),
                 Arc::clone(&self.friends),
                 Arc::clone(&self.hub.peer_endpoints),
-                sink,
+                sink.clone(),
             );
+            // Підіймаємо глобальний `iroh` P2P/Relay вузол у фоні (не блокує старт ядра!)
+            let ident_arc = Arc::clone(&self.identity);
+            let friends_arc = Arc::clone(&self.friends);
+            let hosted_arc = Arc::clone(&self.hosted);
+            let p2p_arc = Arc::clone(&self.p2p);
+            let ff = self.hub.paths.data_dir.join("friends.json");
+            tokio::spawn(async move {
+                let Some(ident) = ident_arc.read().await.clone() else {
+                    return;
+                };
+                match GlobalP2pNode::bind(&ident).await {
+                    Ok(node) => {
+                        *p2p_arc.write().await = Some(node.clone());
+                        node.spawn_accept_loop(
+                            Arc::clone(&ident_arc),
+                            Arc::clone(&friends_arc),
+                            Arc::clone(&hosted_arc),
+                            ff.clone(),
+                            sink.clone(),
+                        );
+                        node.spawn_sync_loop(ident_arc, friends_arc, hosted_arc, ff, sink);
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, "launcher-net: фоновий запуск iroh P2P не вдався");
+                    }
+                }
+            });
         }
         Ok(())
     }

@@ -11,6 +11,19 @@ use super::ids::{NodeId, WorldSessionId};
 #[serde(transparent)]
 pub struct FriendCode(pub String);
 
+/// Стан дружби з вузлом (підтверджена або очікує рішення).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FriendshipState {
+    /// Взаємно підтверджений друг.
+    #[default]
+    Accepted,
+    /// Ми надіслали запит у друзі — очікуємо підтвердження.
+    OutgoingPending,
+    /// Отримано вхідний запит у друзі — очікує нашого «Прийняти» / «Відхилити».
+    IncomingPending,
+}
+
 /// Друг у локальному списку + його останній відомий Presence.
 ///
 /// **Публічний контракт** (`CoreEvent::FriendsPresenceUpdated`).
@@ -21,6 +34,8 @@ pub struct FriendNode {
     pub friend_code: FriendCode,
     /// Публічний ключ Ed25519.
     pub public_key: [u8; 32],
+    #[serde(default)]
+    pub relation: FriendshipState,
     pub added_at: DateTime<Utc>,
     pub presence: PresenceStatus,
     pub open_world: Option<OpenWorld>,

@@ -44,9 +44,10 @@ use crate::design::theme::{
 };
 use crate::design::widgets::{hairline, status_dot, theme_backdrop, with_tooltip};
 use crate::state::{
-    AccountForms, ActiveTask, CatalogState, CreateInstanceForm, DuplicateModalState,
-    InstanceDetailState, InstanceTab, InterceptedModalState, LogEntry, Message, Section,
-    ServerUiState, SettingsDraft, SocialUiState, Toast, ToastKind, WardrobeUiState,
+    AccountForms, AccountLoginTab, ActiveTask, CatalogState, CharacterMood, CreateInstanceForm,
+    DuplicateModalState, InstanceDetailState, InstanceTab, InterceptedModalState, LogEntry,
+    Message, Section, ServerUiState, SettingsDraft, SocialUiState, Toast, ToastKind, UiAnimState,
+    WardrobeUiState,
 };
 use crate::views::{self, instance_monogram, loader_emblem_colors};
 
@@ -65,6 +66,7 @@ pub struct App {
     pub animated_wallpaper: bool,
     pub anim_start: Instant,
     pub anim_time: f32,
+    pub anim: UiAnimState,
     pub rail_hovered: bool,
     pub core: Option<CoreHandle>,
     pub core_version: String,
@@ -114,6 +116,7 @@ pub struct App {
 
     // Каталог і локальна мод-база
     pub catalog: CatalogState,
+    pub cached_catalog_icons: HashMap<String, image::Handle>,
     pub mod_library: Vec<StoredMod>,
 
     // Друзі, LAN-тунель, Mod Sync (Фази 3–4)
@@ -198,9 +201,10 @@ impl App {
             animated_wallpaper: true,
             anim_start: Instant::now(),
             anim_time: 0.0,
+            anim: UiAnimState::default(),
             rail_hovered: false,
             core: None,
-            core_version: "0.1.0".to_owned(),
+            core_version: env!("CARGO_PKG_VERSION").to_owned(),
             data_dir: None,
             data_dir_label: "…".to_owned(),
             settings_draft: SettingsDraft::from_config(&default_cfg),
@@ -239,6 +243,7 @@ impl App {
             preview_skin: None,
             cached_avatar_handles: HashMap::new(),
             catalog: CatalogState::default(),
+            cached_catalog_icons: HashMap::new(),
             mod_library: Vec::new(),
             friends: Vec::new(),
             social: SocialUiState::default(),
@@ -287,10 +292,14 @@ impl App {
         // вікно не у фокусі або увімкнено «Режим слабкого ПК».
         let allow_anim =
             !self.global_config.low_spec_mode && self.window_focused && !any_game_running;
-        if allow_anim
-            && (self.animated_wallpaper
-                || (self.section == Section::Accounts && self.wardrobe_ui.animate))
-        {
+        let has_live_motion = self.animated_wallpaper
+            || self.anim.section_enter_t < 0.995
+            || self.anim.launch_ritual_active
+            || self.anim.launch_ritual_t > 0.01
+            || !self.active_tasks.is_empty()
+            || !self.catalog.installing_ids.is_empty()
+            || (self.section == Section::Accounts && self.wardrobe_ui.animate);
+        if allow_anim && has_live_motion {
             subs.push(iced::time::every(Duration::from_millis(33)).map(|_| Message::TickWallpaper));
         }
         if !self.toasts.is_empty() {
@@ -347,6 +356,49 @@ impl App {
             .iter()
             .find(|a| a.is_default)
             .or_else(|| self.accounts.first())
+    }
+
+    /// Контекстна сюжетна репліка залежно від часу доби, обраної теми та активного гравця (#9).
+    pub fn story_greeting(&self) -> (&'static str, String) {
+        use chrono::Timelike;
+        let hour = chrono::Local::now().hour();
+        let time_badge = match hour {
+            5..=11 => "Ранок",
+            12..=17 => "День",
+            18..=22 => "Вечір",
+            _ => "Ніч",
+        };
+        let player = self
+            .active_account()
+            .map(|a| a.username.as_str())
+            .unwrap_or("мандрівнику");
+        let line = match (self.theme_kind, hour) {
+            (ThemeKind::GraphiteAurora, 0..=4 | 21..=23) => {
+                format!("Північне сяйво осяює шлях, {player} — портал відкрито.")
+            }
+            (ThemeKind::GraphiteAurora, _) => {
+                format!("Чистий горизонт аврори, {player} — час у новий світ.")
+            }
+            (ThemeKind::MidnightAmber, 18..=23 | 0..=4) => {
+                format!("Іскри кузні вже палають, {player} — збірка готова до пригод.")
+            }
+            (ThemeKind::MidnightAmber, _) => {
+                format!("Тепле світло бурштину, {player} — твої світи чекають.")
+            }
+            (ThemeKind::Evening, _) => {
+                format!("Сузір'я над горизонтом зійшли, {player} — обирай напрямок.")
+            }
+            (ThemeKind::NordicFrost, _) => {
+                format!("Кришталева тиша півночі, {player} — усе готово до старту.")
+            }
+            (ThemeKind::EmeraldDeep, _) => {
+                format!("Вогники глибинного лісу кличуть, {player} — уперед до відкриттів.")
+            }
+            (ThemeKind::SakuraDusk, _) => {
+                format!("Вітер кружляє пелюстки сакури, {player} — спокійного занурення.")
+            }
+        };
+        (time_badge, line)
     }
 
     pub fn cached_avatar(&self, path: &PathBuf) -> Option<image::Handle> {
@@ -495,16 +547,29 @@ impl App {
             return;
         }
 
+        let is_modpack_mode = self.catalog.content_type == launcher_core::model::ContentType::Modpack
+            || self.catalog.platform == ContentPlatform::Ftb;
+        let is_mod_mode = self.catalog.content_type == launcher_core::model::ContentType::Mod;
+
         let query = ContentQuery {
             text: self.catalog.query.clone(),
             platform: self.catalog.platform,
             content_type: self.catalog.content_type,
-            game_version: target.map(|t| t.minecraft_version.clone()),
-            loader: target.and_then(|t| t.loader.as_ref().map(|(k, _)| *k)),
+            game_version: if is_modpack_mode {
+                None
+            } else {
+                target.map(|t| t.minecraft_version.clone())
+            },
+            loader: if is_mod_mode {
+                target.and_then(|t| t.loader.as_ref().map(|(k, _)| *k))
+            } else {
+                None
+            },
             offset: 0,
             limit: 25,
         };
         self.catalog.loading = true;
+        self.catalog.failed_ids.clear();
         self.send_core(CoreCommand::SearchContent { query });
     }
 
@@ -521,10 +586,17 @@ impl App {
         match message {
             // ───────────── Навігація і тема ─────────────
             Message::SelectSection(sec) => {
+                if self.section != sec && !self.global_config.low_spec_mode {
+                    self.anim.section_enter_t = 0.0;
+                }
                 self.section = sec;
                 match sec {
                     Section::ModLibrary => self.send_core(CoreCommand::RefreshModLibrary),
-                    Section::Accounts => self.send_core(CoreCommand::RefreshAccounts),
+                    Section::Accounts => {
+                        self.anim.mood = CharacterMood::Greeting;
+                        self.anim.mood_timer = 3.2;
+                        self.send_core(CoreCommand::RefreshAccounts);
+                    }
                     Section::Settings => {
                         self.send_core(CoreCommand::DetectJava);
                         self.send_core(CoreCommand::FetchAvailableJavaReleases);
@@ -584,13 +656,58 @@ impl App {
                 clipboard::write(val)
             }
             Message::TickWallpaper => {
+                let prev = self.anim_time;
                 self.anim_time = self.anim_start.elapsed().as_secs_f32();
+                let dt = (self.anim_time - prev).clamp(0.001, 0.1);
+
+                // Плавний перехід при зміні розділу (ease-out glide, #4)
+                if self.anim.section_enter_t < 1.0 {
+                    self.anim.section_enter_t = (self.anim.section_enter_t + dt * 5.2).min(1.0);
+                }
+
+                // Плавна еволюція «Ритуалу запуску» (#9)
+                let ritual_target = if self.anim.launch_ritual_active { 1.0 } else { 0.0 };
+                self.anim.launch_ritual_t +=
+                    (ritual_target - self.anim.launch_ritual_t) * (dt * 4.5).min(1.0);
+                if !self.anim.launch_ritual_active && self.anim.launch_ritual_t < 0.005 {
+                    self.anim.launch_ritual_t = 0.0;
+                }
+
+                // Плавне згладжування прогрес-барів активних задач (#4)
+                for task in &mut self.active_tasks {
+                    let target = match task.bytes_total {
+                        Some(total) if total > 0 => {
+                            (task.bytes_done as f32 / total as f32).clamp(0.0, 1.0) * 100.0
+                        }
+                        _ => 22.0 + 14.0 * (self.anim_time * 2.4).sin().abs(),
+                    };
+                    task.display_progress += (target - task.display_progress) * (dt * 7.5).min(1.0);
+                }
+
+                // Автоматичне повернення 3D-персонажа з привітання/святкування у спокійний стан
+                if self.anim.mood_timer > 0.0 {
+                    self.anim.mood_timer -= dt;
+                    if self.anim.mood_timer <= 0.0
+                        && matches!(
+                            self.anim.mood,
+                            CharacterMood::Greeting | CharacterMood::Celebration
+                        )
+                    {
+                        self.anim.mood = CharacterMood::Idle;
+                    }
+                }
                 Task::none()
             }
             Message::TickToasts => {
                 let now = Instant::now();
-                self.toasts
-                    .retain(|t| now.duration_since(t.created_at) < Duration::from_secs(4));
+                self.toasts.retain(|t| {
+                    let ttl = match t.kind {
+                        ToastKind::Error => Duration::from_secs(8),
+                        ToastKind::Warn => Duration::from_secs(5),
+                        ToastKind::Info | ToastKind::Success => Duration::from_millis(3500),
+                    };
+                    now.duration_since(t.created_at) < ttl
+                });
                 Task::none()
             }
             Message::DismissToast(id) => {
@@ -646,12 +763,15 @@ impl App {
                     );
                     return Task::none();
                 }
+                self.anim.launch_ritual_active = true;
+                self.anim.mood = CharacterMood::LaunchReady;
+                self.anim.mood_timer = 0.0;
                 self.send_core(CoreCommand::LaunchInstance {
                     id,
                     account_id: None,
                     quick_play: None,
                 });
-                self.push_toast(ToastKind::Info, "Запуск Minecraft…");
+                self.push_toast(ToastKind::Info, "Відкриття порталу у Minecraft…");
                 Task::none()
             }
             Message::LaunchSingleplayerWorld(id, world) => {
@@ -660,6 +780,9 @@ impl App {
                     self.push_toast(ToastKind::Warn, "Спочатку додай акаунт гравця.");
                     return Task::none();
                 }
+                self.anim.launch_ritual_active = true;
+                self.anim.mood = CharacterMood::LaunchReady;
+                self.anim.mood_timer = 0.0;
                 self.send_core(CoreCommand::LaunchInstance {
                     id,
                     account_id: None,
@@ -709,6 +832,7 @@ impl App {
             }
             Message::ConfirmDeleteInstance(id) => {
                 self.confirm_delete = None;
+                self.active_tasks.retain(|t| t.instance_id != Some(id));
                 if self
                     .opened_detail
                     .as_ref()
@@ -721,6 +845,7 @@ impl App {
                 Task::none()
             }
             Message::CancelTask(task_id) => {
+                self.active_tasks.retain(|t| t.task_id != task_id);
                 self.send_core(CoreCommand::CancelTask { task_id });
                 Task::none()
             }
@@ -1240,13 +1365,24 @@ impl App {
                     self.push_toast(ToastKind::Warn, "Спочатку створіть інстанс.");
                     return Task::none();
                 };
+                if !self.catalog.installing_ids.insert(project_id.clone()) {
+                    return Task::none();
+                }
+                self.catalog.failed_ids.remove(&project_id);
+                let title_hint = self
+                    .catalog
+                    .hits
+                    .iter()
+                    .find(|h| h.project_id == project_id)
+                    .map(|h| format!("Встановлення «{}»…", h.title))
+                    .unwrap_or_else(|| "Встановлення контенту…".to_owned());
                 self.send_core(CoreCommand::InstallContent {
                     instance_id: target_id,
                     platform,
                     project_id,
                     version_id: None,
                 });
-                self.push_toast(ToastKind::Info, "Встановлення контенту…");
+                self.push_toast(ToastKind::Info, title_hint);
                 Task::none()
             }
             Message::RefreshModLibrary => {
@@ -1365,6 +1501,17 @@ impl App {
                 self.send_core(CoreCommand::AddFriend {
                     code: launcher_core::model::FriendCode(code),
                 });
+                self.push_toast(ToastKind::Info, "Надсилання запиту у друзі…");
+                Task::none()
+            }
+            Message::AcceptFriendRequest(node_id) => {
+                self.send_core(CoreCommand::AcceptFriendRequest { node_id });
+                self.push_toast(ToastKind::Success, "Запит у друзі прийнято!");
+                Task::none()
+            }
+            Message::RejectFriendRequest(node_id) => {
+                self.send_core(CoreCommand::RejectFriendRequest { node_id });
+                self.push_toast(ToastKind::Info, "Запит у друзі відхилено.");
                 Task::none()
             }
             Message::RemoveFriend(node_id) => {
@@ -1502,29 +1649,39 @@ impl App {
             }
             Message::AuthlibUrlChanged(v) => {
                 self.account_forms.authlib_url = v;
-                Task::none()
-            }
-            Message::AuthlibPresetElyBy => {
-                self.account_forms.authlib_url = "ely.by".to_owned();
+                self.account_forms.auth_error = None;
                 Task::none()
             }
             Message::AuthlibUsernameChanged(v) => {
                 self.account_forms.authlib_username = v;
+                self.account_forms.auth_error = None;
                 Task::none()
             }
             Message::AuthlibPasswordChanged(v) => {
                 self.account_forms.authlib_password = v;
+                self.account_forms.auth_error = None;
                 Task::none()
             }
             Message::SubmitAddAuthlibAccount => {
-                let url = self.account_forms.authlib_url.trim().to_owned();
+                let url = if self.account_forms.login_tab == AccountLoginTab::ElyBy {
+                    "ely.by".to_owned()
+                } else {
+                    self.account_forms.authlib_url.trim().to_owned()
+                };
                 let user = self.account_forms.authlib_username.trim().to_owned();
                 let pass = self.account_forms.authlib_password.clone();
                 if url.is_empty() || user.is_empty() || pass.is_empty() {
-                    self.push_toast(ToastKind::Warn, "Заповніть URL, логін та пароль.");
+                    let msg = if self.account_forms.login_tab == AccountLoginTab::ElyBy {
+                        "Введіть Email (або нікнейм) і пароль від вашого акаунта Ely.by."
+                    } else {
+                        "Заповніть адресу сервера (URL), логін та пароль."
+                    };
+                    self.account_forms.auth_error = Some(msg.to_owned());
+                    self.push_toast(ToastKind::Warn, msg);
                     return Task::none();
                 }
-                self.account_forms.authlib_password.clear();
+                self.account_forms.auth_error = None;
+                self.account_forms.auth_submitting = true;
                 self.send_core(CoreCommand::AddAuthlibAccount {
                     server_url: url,
                     username: user,
@@ -2151,6 +2308,48 @@ impl App {
                 });
                 Task::none()
             }
+            Message::OpenModpackCatalogFromCreateModal => {
+                self.create_modal = None;
+                self.catalog.content_type = launcher_core::model::ContentType::Modpack;
+                if !matches!(
+                    self.catalog.platform,
+                    ContentPlatform::Modrinth | ContentPlatform::CurseForge | ContentPlatform::Ftb
+                ) {
+                    self.catalog.platform = ContentPlatform::Modrinth;
+                }
+                self.section = Section::Catalog;
+                self.trigger_catalog_search();
+                Task::none()
+            }
+            Message::InstallOnlineModpack(platform, project_id, title) => {
+                if !self.catalog.installing_ids.insert(project_id.clone()) {
+                    return Task::none();
+                }
+                self.catalog.failed_ids.remove(&project_id);
+                self.send_core(CoreCommand::InstallOnlineModpack {
+                    platform,
+                    project_id,
+                    version_id: None,
+                    title: Some(title.clone()),
+                });
+                self.push_toast(ToastKind::Info, format!("Встановлення модпаку «{title}»…"));
+                Task::none()
+            }
+            Message::AccountLoginTabSelected(tab) => {
+                self.account_forms.login_tab = tab;
+                self.account_forms.auth_error = None;
+                Task::none()
+            }
+            Message::TriggerCharacterMood(mood) => {
+                self.anim.mood = mood;
+                self.anim.mood_timer = match mood {
+                    CharacterMood::Greeting => 3.5,
+                    CharacterMood::Celebration => 3.0,
+                    _ => 0.0,
+                };
+                self.wardrobe_ui.animate = true;
+                Task::none()
+            }
         }
     }
 
@@ -2251,6 +2450,27 @@ impl App {
                 mods,
                 assets,
             } => {
+                // Попередньо кешуємо локальні іконки модів, ресурспаків, шейдерів і світів (#8)
+                for m in &mods {
+                    if let Some(ref ic) = m.icon_path {
+                        self.cache_image_path(ic);
+                    }
+                }
+                for a in assets
+                    .resourcepacks
+                    .iter()
+                    .chain(assets.shaderpacks.iter())
+                {
+                    if let Some(ref ic) = a.icon_path {
+                        self.cache_image_path(ic);
+                    }
+                }
+                for w in &assets.worlds {
+                    if let Some(ref ic) = w.icon_path {
+                        self.cache_image_path(ic);
+                    }
+                }
+
                 let loaded_id = config.id;
                 let preserve_filter = self
                     .opened_detail
@@ -2277,8 +2497,22 @@ impl App {
             }
             CoreEvent::InstanceStateChanged { instance_id, state } => {
                 let just_running = matches!(state, InstanceState::Running { .. });
+                let is_preparing = matches!(state, InstanceState::Preparing { .. });
                 if let Some(inst) = self.instances.iter_mut().find(|i| i.id == instance_id) {
                     inst.state = state;
+                }
+                if is_preparing {
+                    self.anim.launch_ritual_active = true;
+                    self.anim.mood = CharacterMood::LaunchReady;
+                } else {
+                    let any_preparing = self
+                        .instances
+                        .iter()
+                        .any(|i| matches!(i.state, InstanceState::Preparing { .. }));
+                    self.anim.launch_ritual_active = any_preparing;
+                    if !any_preparing && self.anim.mood == CharacterMood::LaunchReady {
+                        self.anim.mood = CharacterMood::Idle;
+                    }
                 }
                 if just_running
                     && (self.global_config.hide_on_launch || self.global_config.low_spec_mode)
@@ -2303,6 +2537,15 @@ impl App {
                 self.push_toast(ToastKind::Success, format!("Логи на mclo.gs: {url}"));
             }
             CoreEvent::AccountsUpdated { accounts } => {
+                let was_submitting = self.account_forms.auth_submitting;
+                self.account_forms.auth_submitting = false;
+                self.account_forms.auth_error = None;
+                if was_submitting {
+                    self.account_forms.authlib_password.clear();
+                    self.anim.mood = CharacterMood::Celebration;
+                    self.anim.mood_timer = 3.2;
+                    self.push_toast(ToastKind::Success, "Акаунт успішно додано!");
+                }
                 self.accounts = accounts;
                 self.sync_active_cosmetic_textures();
             }
@@ -2324,8 +2567,43 @@ impl App {
             }
             CoreEvent::ContentSearchResults { hits, total } => {
                 self.catalog.loading = false;
+                let urls: Vec<String> = hits
+                    .iter()
+                    .filter_map(|h| h.icon_url.clone())
+                    .filter(|u| !self.cached_catalog_icons.contains_key(u))
+                    .collect();
+                if !urls.is_empty() {
+                    self.send_core(CoreCommand::FetchCatalogIcons { urls });
+                }
                 self.catalog.hits = hits;
                 self.catalog.total = total;
+            }
+            CoreEvent::ContentInstallFinished {
+                project_id,
+                success,
+                message,
+                ..
+            } => {
+                self.catalog.installing_ids.remove(&project_id);
+                if success {
+                    self.catalog.failed_ids.remove(&project_id);
+                    self.catalog.installed_session_ids.insert(project_id);
+                    self.anim.mood = CharacterMood::Celebration;
+                    self.anim.mood_timer = 2.8;
+                    if let Some(m) = message {
+                        self.push_toast(ToastKind::Success, m);
+                    }
+                } else if let Some(err) = message {
+                    self.catalog.failed_ids.insert(project_id, err);
+                }
+            }
+            CoreEvent::CatalogIconReady { url, path } => {
+                if !self.cached_catalog_icons.contains_key(&url)
+                    && let Ok(bytes) = std::fs::read(&path)
+                {
+                    self.cached_catalog_icons
+                        .insert(url, image::Handle::from_bytes(bytes));
+                }
             }
             CoreEvent::ModLibraryListed { mods } => {
                 self.mod_library = mods;
@@ -2351,6 +2629,28 @@ impl App {
             }
             CoreEvent::FriendsPresenceUpdated { friends } => {
                 self.friends = friends;
+            }
+            CoreEvent::FriendRequestReceived { display_name, .. } => {
+                self.push_toast(
+                    ToastKind::Info,
+                    format!("Новий запит у друзі від {display_name}! Відкрий вкладку «Друзі», щоб прийняти."),
+                );
+            }
+            CoreEvent::FriendRequestSent {
+                display_name,
+                delivered_online,
+            } => {
+                if delivered_online {
+                    self.push_toast(
+                        ToastKind::Success,
+                        format!("Запит у друзі доставлено гравцю {display_name}!"),
+                    );
+                } else {
+                    self.push_toast(
+                        ToastKind::Info,
+                        format!("Запит для {display_name} збережено — буде доставлено автоматично, щойно друг зайде онлайн."),
+                    );
+                }
             }
             CoreEvent::WorldHosted { world } => {
                 self.social.active_session_id = Some(world.session_id);
@@ -2439,13 +2739,19 @@ impl App {
                     buf.drain(0..drop_n);
                 }
             }
-            CoreEvent::TaskStarted { task_id, title } => {
+            CoreEvent::TaskStarted {
+                task_id,
+                title,
+                instance_id,
+            } => {
                 self.active_tasks.push(ActiveTask {
                     task_id,
                     title,
+                    instance_id,
                     stage: launcher_core::model::TaskStage::Queued,
                     bytes_done: 0,
                     bytes_total: None,
+                    display_progress: 0.0,
                 });
             }
             CoreEvent::TaskProgress {
@@ -2583,10 +2889,15 @@ impl App {
                 self.installing_gamemode = false;
                 self.checking_app_update = false;
                 self.installing_app_update = false;
+                self.anim.launch_ritual_active = false;
                 let msg = match recoverable_hint {
                     Some(h) => format!("{message} · {h}"),
                     None => message,
                 };
+                if self.account_forms.auth_submitting {
+                    self.account_forms.auth_submitting = false;
+                    self.account_forms.auth_error = Some(msg.clone());
+                }
                 self.push_toast(ToastKind::Error, msg);
             }
             _ => {}
@@ -2610,8 +2921,23 @@ impl App {
         };
         let top_bar = self.view_clean_topbar(p);
         let main_content = self.view_active_section(p);
+        let enter_offset = if self.global_config.low_spec_mode {
+            0.0
+        } else {
+            let inv = (1.0 - self.anim.section_enter_t).clamp(0.0, 1.0);
+            inv * inv * inv * 14.0
+        };
+        let animated_section = container(main_content)
+            .padding(Padding {
+                top: enter_offset,
+                right: 0.0,
+                bottom: 0.0,
+                left: 0.0,
+            })
+            .width(Length::Fill)
+            .height(Length::Fill);
 
-        let workspace_col = column![top_bar, main_content]
+        let workspace_col = column![top_bar, animated_section]
             .spacing(12)
             .padding(Padding {
                 top: 10.0,
@@ -2630,14 +2956,21 @@ impl App {
             .width(Length::Fill)
             .height(Length::Fill);
 
-        // Цілісний фон (кешований арт-фон теми або безшовний градієнт + живі частинки)
+        let launch_boost = if self.global_config.low_spec_mode {
+            0.0
+        } else {
+            self.anim.launch_ritual_t
+        };
+
+        // Цілісний фон (кешований арт-фон теми або безшовний градієнт + живі частинки + ритуал запуску)
         let mut layers = stack![
             theme_backdrop(
                 &self.backdrop_cache,
                 self.theme_kind,
                 self.background_style,
-                self.animated_wallpaper,
+                self.animated_wallpaper && !self.global_config.low_spec_mode,
                 self.anim_time,
+                launch_boost,
                 p,
             ),
             shell

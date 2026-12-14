@@ -140,6 +140,7 @@ impl CoreBootstrap {
                     )
                     .await;
                 let _ = mp.attach_sink(ctx.sink.clone()).await;
+                let _ = mp.attach_tasks(ctx.tasks.clone()).await;
             }
             if let Some(ms) = &ctx.services.mod_sync {
                 let _ = ms.attach_sink(ctx.sink.clone()).await;
@@ -179,7 +180,13 @@ impl CoreBootstrap {
                 }
 
                 if let CoreCommand::CancelTask { task_id } = cmd {
-                    ctx.tasks.cancel(task_id);
+                    let _ = ctx.tasks.cancel(task_id);
+                    ctx.sink
+                        .emit(CoreEvent::TaskFinished {
+                            task_id,
+                            outcome: TaskOutcome::Cancelled,
+                        })
+                        .await;
                     continue;
                 }
 
@@ -244,7 +251,10 @@ async fn emit_instance_detail(ctx: &RuntimeContext, id: InstanceId) -> CoreResul
     let mods = mgr
         .list_mods_with_cache(id, Some(&ctx.paths.cache_dir()))
         .await?;
-    let assets = mgr.list_assets(id).await.unwrap_or_default();
+    let assets = mgr
+        .list_assets_with_cache(id, Some(&ctx.paths.cache_dir()))
+        .await
+        .unwrap_or_default();
     ctx.sink
         .emit(CoreEvent::InstanceDetailLoaded {
             config: Box::new(cfg),
@@ -424,6 +434,7 @@ async fn dispatch_command(cmd: CoreCommand, ctx: RuntimeContext) -> CoreResult<(
                 .emit(CoreEvent::TaskStarted {
                     task_id,
                     title: format!("Встановлення Java {major_version} (Adoptium Temurin)"),
+                    instance_id: None,
                 })
                 .await;
 
@@ -489,6 +500,15 @@ async fn dispatch_command(cmd: CoreCommand, ctx: RuntimeContext) -> CoreResult<(
             emit_instance_detail(&ctx, id).await
         }
         CoreCommand::DeleteInstance { id } => {
+            for tid in ctx.tasks.cancel_for_instance(id) {
+                ctx.sink
+                    .emit(CoreEvent::TaskFinished {
+                        task_id: tid,
+                        outcome: TaskOutcome::Cancelled,
+                    })
+                    .await;
+            }
+            let _ = ctx.launcher.kill(id).await;
             let mgr = InstanceManager::new(ctx.paths.instances_dir());
             mgr.delete(id).await?;
             emit_instances(&ctx).await
@@ -542,7 +562,13 @@ async fn dispatch_command(cmd: CoreCommand, ctx: RuntimeContext) -> CoreResult<(
             emit_accounts(&ctx).await
         }
         CoreCommand::CancelTask { task_id } => {
-            ctx.tasks.cancel(task_id);
+            let _ = ctx.tasks.cancel(task_id);
+            ctx.sink
+                .emit(CoreEvent::TaskFinished {
+                    task_id,
+                    outcome: TaskOutcome::Cancelled,
+                })
+                .await;
             Ok(())
         }
         CoreCommand::SearchContent { query } => {
@@ -562,15 +588,14 @@ async fn dispatch_command(cmd: CoreCommand, ctx: RuntimeContext) -> CoreResult<(
             project_id,
             version_id,
         } => {
-            let port = ctx
-                .services
-                .mod_platform
-                .as_ref()
-                .ok_or(CoreError::ServiceUnavailable("mod_platform"))?;
-            port.install_content(instance_id, platform, project_id, version_id)
-                .await?;
-            emit_instances(&ctx).await?;
-            emit_instance_detail(&ctx, instance_id).await
+            Box::pin(run_install_content(
+                &ctx,
+                instance_id,
+                platform,
+                project_id,
+                version_id,
+            ))
+            .await
         }
         CoreCommand::ToggleInstanceMod {
             instance_id,
@@ -758,6 +783,20 @@ async fn dispatch_command(cmd: CoreCommand, ctx: RuntimeContext) -> CoreResult<(
                 .ok_or(CoreError::ServiceUnavailable("social_net"))?;
             port.add_friend(code).await
         }
+        CoreCommand::AcceptFriendRequest { node_id } => {
+            let port = ctx
+                .services
+                .social_net
+                .ok_or(CoreError::ServiceUnavailable("social_net"))?;
+            port.accept_friend_request(node_id).await
+        }
+        CoreCommand::RejectFriendRequest { node_id } => {
+            let port = ctx
+                .services
+                .social_net
+                .ok_or(CoreError::ServiceUnavailable("social_net"))?;
+            port.reject_friend_request(node_id).await
+        }
         CoreCommand::RemoveFriend { node_id } => {
             let port = ctx
                 .services
@@ -798,12 +837,7 @@ async fn dispatch_command(cmd: CoreCommand, ctx: RuntimeContext) -> CoreResult<(
             session_id,
             instance_id,
         } => {
-            let port = ctx
-                .services
-                .social_net
-                .ok_or(CoreError::ServiceUnavailable("social_net"))?;
-            port.join_friend_world(friend, session_id, instance_id)
-                .await
+            Box::pin(run_join_friend_world(&ctx, friend, session_id, instance_id)).await
         }
         CoreCommand::CreateServerFromInstance { instance_id, name } => {
             let port = ctx
@@ -1158,6 +1192,18 @@ async fn dispatch_command(cmd: CoreCommand, ctx: RuntimeContext) -> CoreResult<(
         }
         CoreCommand::CheckForUpdates { manual } => Box::pin(run_check_updates(&ctx, manual)).await,
         CoreCommand::InstallAppUpdate { info } => Box::pin(run_install_update(&ctx, *info)).await,
+        CoreCommand::InstallOnlineModpack {
+            platform,
+            project_id,
+            version_id,
+            title,
+        } => {
+            Box::pin(run_install_online_modpack(
+                &ctx, platform, project_id, version_id, title,
+            ))
+            .await
+        }
+        CoreCommand::FetchCatalogIcons { urls } => Box::pin(run_fetch_catalog_icons(&ctx, urls)).await,
         CoreCommand::Shutdown => Ok(()),
     }
 }
@@ -1192,12 +1238,13 @@ async fn prepare_instance_full(
         .map(|(k, v)| (k, v.to_owned()));
 
     let task_id = TaskId::new();
-    let cancel = ctx.tasks.register(task_id);
+    let cancel = ctx.tasks.register_for_instance(task_id, Some(instance_id));
 
     ctx.sink
         .emit(CoreEvent::TaskStarted {
             task_id,
             title: format!("Підготовка «{}» (MC {mc_version})", cfg.name),
+            instance_id: Some(instance_id),
         })
         .await;
     ctx.sink
@@ -1598,7 +1645,45 @@ async fn emit_accounts(ctx: &RuntimeContext) -> CoreResult<()> {
     if let Some(srv) = ctx.skin_server.lock().await.as_ref() {
         srv.sync_accounts(&accounts).await;
     }
+    if let Some(social) = &ctx.services.social_net
+        && let Some(active) = accounts.iter().find(|a| a.is_default).or(accounts.first())
+    {
+        let _ = social.set_display_name(active.username.clone()).await;
+    }
     ctx.sink.emit(CoreEvent::AccountsUpdated { accounts }).await;
+    Ok(())
+}
+
+async fn run_join_friend_world(
+    ctx: &RuntimeContext,
+    friend: crate::model::NodeId,
+    session_id: crate::model::WorldSessionId,
+    instance_id: Option<InstanceId>,
+) -> CoreResult<()> {
+    let port = ctx
+        .services
+        .social_net
+        .as_ref()
+        .ok_or(CoreError::ServiceUnavailable("social_net"))?;
+    let (local_port, host_name) = port.join_friend_world_tunnel(friend, session_id).await?;
+    ctx.sink
+        .emit(CoreEvent::TunnelReady {
+            local_port,
+            host_name,
+        })
+        .await;
+    if let Some(inst_id) = instance_id {
+        Box::pin(launch_instance(
+            ctx,
+            inst_id,
+            None,
+            Some(crate::contract::QuickPlay::Multiplayer {
+                host: "127.0.0.1".into(),
+                port: local_port,
+            }),
+        ))
+        .await?;
+    }
     Ok(())
 }
 
@@ -1858,6 +1943,7 @@ async fn run_install_mangohud(ctx: &RuntimeContext) -> CoreResult<()> {
         .emit(CoreEvent::TaskStarted {
             task_id,
             title: "Завантаження MangoHud".into(),
+            instance_id: None,
         })
         .await;
 
@@ -1913,6 +1999,7 @@ async fn run_install_gamemode(ctx: &RuntimeContext) -> CoreResult<()> {
         .emit(CoreEvent::TaskStarted {
             task_id,
             title: "Встановлення GameMode".into(),
+            instance_id: None,
         })
         .await;
 
@@ -1989,6 +2076,7 @@ async fn run_install_update(
         .emit(CoreEvent::TaskStarted {
             task_id,
             title: format!("Оновлення EXMLauncher до v{target_ver}"),
+            instance_id: None,
         })
         .await;
 
@@ -2041,6 +2129,182 @@ async fn run_install_update(
             Err(err)
         }
     }
+}
+
+async fn run_install_content(
+    ctx: &RuntimeContext,
+    instance_id: InstanceId,
+    platform: crate::model::ContentPlatform,
+    project_id: String,
+    version_id: Option<String>,
+) -> CoreResult<()> {
+    let port = ctx
+        .services
+        .mod_platform
+        .as_ref()
+        .ok_or(CoreError::ServiceUnavailable("mod_platform"))?;
+    let res = port
+        .install_content(instance_id, platform, project_id.clone(), version_id)
+        .await;
+    match res {
+        Ok(()) => {
+            ctx.sink
+                .emit(CoreEvent::ContentInstallFinished {
+                    instance_id: Some(instance_id),
+                    platform,
+                    project_id,
+                    success: true,
+                    message: None,
+                })
+                .await;
+            emit_instances(ctx).await?;
+            emit_instance_detail(ctx, instance_id).await
+        }
+        Err(err) => {
+            let msg = match &err {
+                CoreError::Cancelled => "Встановлення скасовано".to_owned(),
+                _ => err.to_string(),
+            };
+            ctx.sink
+                .emit(CoreEvent::ContentInstallFinished {
+                    instance_id: Some(instance_id),
+                    platform,
+                    project_id,
+                    success: false,
+                    message: Some(msg),
+                })
+                .await;
+            Err(err)
+        }
+    }
+}
+
+async fn run_install_online_modpack(
+    ctx: &RuntimeContext,
+    platform: crate::model::ContentPlatform,
+    project_id: String,
+    version_id: Option<String>,
+    title: Option<String>,
+) -> CoreResult<()> {
+    let port = ctx
+        .services
+        .mod_platform
+        .as_ref()
+        .ok_or(CoreError::ServiceUnavailable("mod_platform"))?;
+    let res = port
+        .install_online_modpack(platform, project_id.clone(), version_id, title)
+        .await;
+    match res {
+        Ok(new_id) => {
+            ctx.sink
+                .emit(CoreEvent::ContentInstallFinished {
+                    instance_id: Some(new_id),
+                    platform,
+                    project_id,
+                    success: true,
+                    message: Some("Модпак встановлено як нову збірку!".to_owned()),
+                })
+                .await;
+            emit_instances(ctx).await?;
+            let _ = emit_instance_detail(ctx, new_id).await;
+            Ok(())
+        }
+        Err(err) => {
+            let msg = match &err {
+                CoreError::Cancelled => "Встановлення модпаку скасовано".to_owned(),
+                _ => err.to_string(),
+            };
+            ctx.sink
+                .emit(CoreEvent::ContentInstallFinished {
+                    instance_id: None,
+                    platform,
+                    project_id,
+                    success: false,
+                    message: Some(msg),
+                })
+                .await;
+            Err(err)
+        }
+    }
+}
+
+async fn run_fetch_catalog_icons(ctx: &RuntimeContext, urls: Vec<String>) -> CoreResult<()> {
+    use futures::stream::{self, StreamExt};
+    use sha2::{Digest, Sha256};
+
+    let icons_dir = ctx.paths.cache_dir().join("icons");
+    let _ = tokio::fs::create_dir_all(&icons_dir).await;
+
+    let mut unique = Vec::new();
+    let mut seen = HashSet::new();
+    for u in urls {
+        let trimmed = u.trim();
+        if (trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+            && seen.insert(trimmed.to_owned())
+        {
+            unique.push(trimmed.to_owned());
+        }
+    }
+
+    let http = ctx.http.clone();
+    let sink = ctx.sink.clone();
+
+    stream::iter(unique)
+        .for_each_concurrent(6, move |url| {
+            let icons_dir = icons_dir.clone();
+            let http = http.clone();
+            let sink = sink.clone();
+            async move {
+                let hash = hex::encode(Sha256::digest(url.as_bytes()));
+                let key = &hash[..24];
+                let cached = icons_dir.join(format!("{key}.png"));
+                if cached.is_file() {
+                    sink.emit(CoreEvent::CatalogIconReady { url, path: cached })
+                        .await;
+                    return;
+                }
+                let Ok(resp) = http
+                    .get(&url)
+                    .timeout(Duration::from_secs(10))
+                    .send()
+                    .await
+                else {
+                    return;
+                };
+                if !resp.status().is_success() {
+                    return;
+                }
+                let Ok(bytes) = resp.bytes().await else {
+                    return;
+                };
+                if bytes.is_empty() || bytes.len() > 6 * 1024 * 1024 {
+                    return;
+                }
+                let target = cached.clone();
+                let saved = tokio::task::spawn_blocking(move || -> Option<PathBuf> {
+                    let img = image::load_from_memory(&bytes).ok()?;
+                    let thumb = if img.width() > 96 || img.height() > 96 {
+                        img.thumbnail(96, 96)
+                    } else {
+                        img
+                    };
+                    let tmp = target.with_extension("png.tmp");
+                    thumb.save_with_format(&tmp, image::ImageFormat::Png).ok()?;
+                    let _ = std::fs::rename(&tmp, &target);
+                    Some(target)
+                })
+                .await
+                .ok()
+                .flatten();
+
+                if let Some(path) = saved {
+                    sink.emit(CoreEvent::CatalogIconReady { url, path }).await;
+                }
+            }
+        })
+        .await;
+
+    Ok(())
 }
 
 #[cfg(test)]

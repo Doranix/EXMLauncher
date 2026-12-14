@@ -113,6 +113,8 @@ pub enum CoreCommand {
 
     // ───────────── Фаза 4: друзі та мережа ─────────────
     AddFriend { code: FriendCode },
+    AcceptFriendRequest { node_id: NodeId },
+    RejectFriendRequest { node_id: NodeId },
     RemoveFriend { node_id: NodeId },
     /// Опублікувати відкритий LAN-світ інстансу друзям.
     HostWorld { instance_id: InstanceId, lan_port: u16, access: AccessMode },
@@ -237,6 +239,16 @@ pub enum CoreCommand {
     /// Завантажити та атомарно встановити оновлення EXMLauncher (не чіпаючи файли даних).
     InstallAppUpdate { info: Box<crate::updater::AppUpdateInfo> },
 
+    /// Встановити онлайн-модпак із Каталогу (Modrinth / CurseForge / FTB) — автоматично створює новий інстанс.
+    InstallOnlineModpack {
+        platform: ContentPlatform,
+        project_id: String,
+        version_id: Option<String>,
+        title: Option<String>,
+    },
+    /// Фоново завантажити та закешувати іконки контенту з Каталогу (`cache/icons/`).
+    FetchCatalogIcons { urls: Vec<String> },
+
     /// Коректно зупинити рантайм ядра.
     Shutdown,
 }
@@ -276,6 +288,8 @@ impl CoreCommand {
             Self::ExecuteModSync { .. } => "ExecuteModSync",
             Self::RollbackModSync { .. } => "RollbackModSync",
             Self::AddFriend { .. } => "AddFriend",
+            Self::AcceptFriendRequest { .. } => "AcceptFriendRequest",
+            Self::RejectFriendRequest { .. } => "RejectFriendRequest",
             Self::RemoveFriend { .. } => "RemoveFriend",
             Self::HostWorld { .. } => "HostWorld",
             Self::StopHosting { .. } => "StopHosting",
@@ -323,6 +337,8 @@ impl CoreCommand {
             Self::InstallOptimizationPack { .. } => "InstallOptimizationPack",
             Self::CheckForUpdates { .. } => "CheckForUpdates",
             Self::InstallAppUpdate { .. } => "InstallAppUpdate",
+            Self::InstallOnlineModpack { .. } => "InstallOnlineModpack",
+            Self::FetchCatalogIcons { .. } => "FetchCatalogIcons",
             Self::Shutdown => "Shutdown",
         }
     }

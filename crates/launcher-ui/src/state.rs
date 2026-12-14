@@ -1,5 +1,6 @@
 //! Типи стану, розділів Гібридного Rail, вкладок інстансу, форм, тостів та повідомлень `launcher-ui`.
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -128,9 +129,44 @@ impl InstanceTab {
 pub struct ActiveTask {
     pub task_id: TaskId,
     pub title: String,
+    pub instance_id: Option<InstanceId>,
     pub stage: TaskStage,
     pub bytes_done: u64,
     pub bytes_total: Option<u64>,
+    /// Плавно інтерпольований відсоток прогресу (0.0..=100.0) для м'якої анімації смужки (#4).
+    pub display_progress: f32,
+}
+
+/// Настрій / поза 3D-персонажа у студії скінів (#9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CharacterMood {
+    #[default]
+    Greeting,
+    Idle,
+    LaunchReady,
+    Celebration,
+}
+
+/// Стан плавних UI-анімацій, переходів та «Ритуалу запуску» (#4 + #9).
+#[derive(Debug, Clone)]
+pub struct UiAnimState {
+    pub section_enter_t: f32,
+    pub launch_ritual_t: f32,
+    pub launch_ritual_active: bool,
+    pub mood: CharacterMood,
+    pub mood_timer: f32,
+}
+
+impl Default for UiAnimState {
+    fn default() -> Self {
+        Self {
+            section_enter_t: 1.0,
+            launch_ritual_t: 0.0,
+            launch_ritual_active: false,
+            mood: CharacterMood::Greeting,
+            mood_timer: 3.4,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -284,6 +320,12 @@ pub struct CatalogState {
     pub hits: Vec<ContentSearchHit>,
     pub total: u32,
     pub loading: bool,
+    /// Проєкти, що прямо зараз завантажуються (блокування повторного кліку + індикатор, #13).
+    pub installing_ids: HashSet<String>,
+    /// Проєкти, успішно встановлені у цій сесії (миттєвий бейдж «✓ Встановлено», #13).
+    pub installed_session_ids: HashSet<String>,
+    /// Помилка встановлення по `project_id` для показу прямо на картці (#13).
+    pub failed_ids: HashMap<String, String>,
 }
 
 impl Default for CatalogState {
@@ -297,6 +339,9 @@ impl Default for CatalogState {
             hits: Vec::new(),
             total: 0,
             loading: false,
+            installing_ids: HashSet::new(),
+            installed_session_ids: HashSet::new(),
+            failed_ids: HashMap::new(),
         }
     }
 }
@@ -318,12 +363,23 @@ pub struct InterceptedModalState {
     pub remember_dismiss: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AccountLoginTab {
+    #[default]
+    ElyBy,
+    Offline,
+    CustomAuthlib,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct AccountForms {
+    pub login_tab: AccountLoginTab,
     pub offline_username: String,
     pub authlib_url: String,
     pub authlib_username: String,
     pub authlib_password: String,
+    pub auth_submitting: bool,
+    pub auth_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -571,6 +627,8 @@ pub enum Message {
     SubmitJoinByInvite,
     AddFriendInputChanged(String),
     SubmitAddFriend,
+    AcceptFriendRequest(NodeId),
+    RejectFriendRequest(NodeId),
     RemoveFriend(NodeId),
     HostLanPortChanged(String),
     HostAccessSelected(AccessMode),
@@ -596,7 +654,6 @@ pub enum Message {
     OfflineUsernameChanged(String),
     SubmitAddOfflineAccount,
     AuthlibUrlChanged(String),
-    AuthlibPresetElyBy,
     AuthlibUsernameChanged(String),
     AuthlibPasswordChanged(String),
     SubmitAddAuthlibAccount,
@@ -692,4 +749,10 @@ pub enum Message {
     PreviewOnlineSkin(OnlineSkinHit),
     ClearOnlineSkinPreview,
     DownloadAndApplyOnlineSkin(OnlineSkinHit),
+
+    // Клієнтський UX-реліз (#3, #4, #6, #9, #13)
+    OpenModpackCatalogFromCreateModal,
+    InstallOnlineModpack(ContentPlatform, String, String),
+    AccountLoginTabSelected(AccountLoginTab),
+    TriggerCharacterMood(CharacterMood),
 }

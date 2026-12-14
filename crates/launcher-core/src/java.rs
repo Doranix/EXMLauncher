@@ -600,6 +600,8 @@ async fn collect_candidates(launcher_java_dir: &Path, custom_paths: &[PathBuf]) 
 /// Запускає `java -XshowSettings:properties -version` і читає властивості з stderr.
 pub async fn probe_java(java: &Path) -> CoreResult<JavaInstallation> {
     let mut cmd = tokio::process::Command::new(java);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     cmd.arg("-XshowSettings:properties")
         .arg("-version")
         .stdin(std::process::Stdio::null())

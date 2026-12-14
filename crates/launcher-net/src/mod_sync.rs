@@ -319,6 +319,7 @@ pub async fn execute_sync_plan(
         s.emit(CoreEvent::TaskStarted {
             task_id,
             title: format!("Синхронізація модів «{}»", cfg.name),
+            instance_id: Some(plan.instance_id),
         })
         .await;
     }

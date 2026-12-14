@@ -3,7 +3,7 @@
 use iced::widget::{button, column, container, row, scrollable, space, text, text_input};
 use iced::{Alignment, Element, Length};
 
-use launcher_core::model::{AccessMode, PresenceStatus};
+use launcher_core::model::{AccessMode, FriendshipState, PresenceStatus};
 
 use crate::app::App;
 use crate::design::fonts;
@@ -13,6 +13,14 @@ use crate::design::widgets::status_dot;
 use crate::state::Message;
 use crate::views::badge;
 
+fn short_friend_code(code: &str) -> String {
+    if code.len() > 20 {
+        format!("{}…{}", &code[..12], &code[code.len() - 5..])
+    } else {
+        code.to_owned()
+    }
+}
+
 pub fn view_friends(app: &App, p: ThemePalette) -> Element<'_, Message> {
     let my_code = app
         .social
@@ -20,6 +28,7 @@ pub fn view_friends(app: &App, p: ThemePalette) -> Element<'_, Message> {
         .as_ref()
         .map(|c| c.0.as_str())
         .unwrap_or("Генерація Ed25519…");
+    let my_code_short = short_friend_code(my_code);
 
     let active_inst = app
         .selected_instance
@@ -28,11 +37,11 @@ pub fn view_friends(app: &App, p: ThemePalette) -> Element<'_, Message> {
 
     let header = row![
         column![
-            text("Друзі, LAN-світи та Mod Sync")
+            text("Друзі, глобальний P2P та Mod Sync")
                 .font(fonts::UI_SEMIBOLD)
                 .size(26)
                 .color(p.text_primary),
-            text("Крипто-ідентичність Ed25519 · Автовиявлення LAN · Прямий тунель і синхронізація модів без сирих IP.")
+            text("Глобальна мережа P2P/Relay (iroh + Ed25519) · Взаємні запити у друзі · Тунель через інтернет і LAN без порт-форвардингу.")
                 .size(12)
                 .color(p.text_secondary),
         ]
@@ -40,10 +49,10 @@ pub fn view_friends(app: &App, p: ThemePalette) -> Element<'_, Message> {
         space::horizontal(),
         button(
             row![
-                text("Friend Code:").size(11).color(p.text_secondary),
-                text(my_code)
+                text("Мій Friend Code:").size(11).color(p.text_secondary),
+                text(my_code_short)
                     .font(fonts::MONO)
-                    .size(12.5)
+                    .size(12)
                     .color(p.accent_solid),
                 icon(Icon::Copy, 13.5, p.text_secondary),
             ]
@@ -54,7 +63,7 @@ pub fn view_friends(app: &App, p: ThemePalette) -> Element<'_, Message> {
         .style(theme::secondary_button_style(p))
         .on_press(Message::CopyToClipboard(
             my_code.to_owned(),
-            "Friend Code",
+            "Глобальний Friend Code",
         )),
     ]
     .align_y(Alignment::Center);
@@ -175,19 +184,19 @@ pub fn view_friends(app: &App, p: ThemePalette) -> Element<'_, Message> {
     let add_join_row = row![
         container(
             column![
-                text("Додати друга за Friend Code")
+                text("Надіслати запит у друзі за Friend Code")
                     .font(fonts::UI_SEMIBOLD)
                     .size(14)
                     .color(p.text_primary),
                 row![
-                    text_input("EXM-7Q4K-2ZPA@Ім'я", &app.social.add_friend_input)
+                    text_input("Вставте EXM-… код друга", &app.social.add_friend_input)
                         .font(fonts::MONO)
                         .size(12.5)
                         .padding([8, 11])
                         .style(theme::input_style(p))
                         .on_input(Message::AddFriendInputChanged)
                         .on_submit(Message::SubmitAddFriend),
-                    button(text("+ Додати").font(fonts::UI_SEMIBOLD).size(12.5))
+                    button(text("Надіслати запит").font(fonts::UI_SEMIBOLD).size(12.5))
                         .padding([8, 15])
                         .style(theme::primary_button_style(p))
                         .on_press(Message::SubmitAddFriend),
@@ -228,10 +237,143 @@ pub fn view_friends(app: &App, p: ThemePalette) -> Element<'_, Message> {
     ]
     .spacing(12);
 
-    // 3. Список друзів та виявлених LAN-світів
+    // 2.5. Вхідні запити у друзі (якщо є)
+    let incoming: Vec<_> = app
+        .friends
+        .iter()
+        .filter(|f| f.relation == FriendshipState::IncomingPending)
+        .collect();
+    let outgoing: Vec<_> = app
+        .friends
+        .iter()
+        .filter(|f| f.relation == FriendshipState::OutgoingPending)
+        .collect();
+    let accepted: Vec<_> = app
+        .friends
+        .iter()
+        .filter(|f| f.relation == FriendshipState::Accepted)
+        .collect();
+
+    let mut page_col = column![header, host_card, add_join_row].spacing(14);
+
+    if !incoming.is_empty() {
+        let mut req_col = column![
+            row![
+                status_dot(p.accent_solid, 9.0),
+                text(format!("Вхідні запити у друзі ({})", incoming.len()))
+                    .font(fonts::UI_SEMIBOLD)
+                    .size(14.5)
+                    .color(p.accent_solid),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(8);
+
+        for req in incoming {
+            req_col = req_col.push(
+                container(
+                    row![
+                        column![
+                            row![
+                                text(&req.display_name)
+                                    .font(fonts::UI_SEMIBOLD)
+                                    .size(14)
+                                    .color(p.text_primary),
+                                badge(short_friend_code(&req.friend_code.0), p.text_secondary, true),
+                                badge("Хоче додати вас", p.accent_solid, false),
+                            ]
+                            .spacing(7)
+                            .align_y(Alignment::Center),
+                            text("Прийміть запит, щоб бачити статус онлайн і грати разом через глобальний тунель.")
+                                .size(11.5)
+                                .color(p.text_secondary),
+                        ]
+                        .spacing(3)
+                        .width(Length::Fill),
+                        button(text("✓ Прийняти").font(fonts::UI_SEMIBOLD).size(12))
+                            .padding([7, 14])
+                            .style(theme::success_button_style(p))
+                            .on_press(Message::AcceptFriendRequest(req.node_id.clone())),
+                        button(text("✕ Відхилити").size(12))
+                            .padding([7, 12])
+                            .style(theme::danger_button_style(p))
+                            .on_press(Message::RejectFriendRequest(req.node_id.clone())),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding([10, 14])
+                .style(theme::subtle_row_style(p)),
+            );
+        }
+
+        page_col = page_col.push(
+            container(req_col)
+                .width(Length::Fill)
+                .padding(14)
+                .style(theme::card_style(p)),
+        );
+    }
+
+    if !outgoing.is_empty() {
+        let mut out_col = column![
+            text(format!("Надіслані запити — очікують підтвердження ({})", outgoing.len()))
+                .font(fonts::UI_SEMIBOLD)
+                .size(13.5)
+                .color(p.warn),
+        ]
+        .spacing(7);
+
+        for req in outgoing {
+            out_col = out_col.push(
+                container(
+                    row![
+                        status_dot(p.warn, 9.0),
+                        column![
+                            row![
+                                text(&req.display_name)
+                                    .font(fonts::UI_SEMIBOLD)
+                                    .size(13.5)
+                                    .color(p.text_primary),
+                                badge(short_friend_code(&req.friend_code.0), p.text_secondary, true),
+                                badge("Очікує підтвердження", p.warn, false),
+                            ]
+                            .spacing(7)
+                            .align_y(Alignment::Center),
+                            text("Запит автоматично доставиться через P2P/Relay, щойно гравець буде онлайн.")
+                                .size(11.5)
+                                .color(p.text_secondary),
+                        ]
+                        .spacing(2)
+                        .width(Length::Fill),
+                        button(text("Скасувати запит").size(11.5))
+                            .padding([6, 11])
+                            .style(theme::danger_button_style(p))
+                            .on_press(Message::RemoveFriend(req.node_id.clone())),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding([10, 14])
+                .style(theme::subtle_row_style(p)),
+            );
+        }
+
+        page_col = page_col.push(
+            container(out_col)
+                .width(Length::Fill)
+                .padding(14)
+                .style(theme::card_style(p)),
+        );
+    }
+
+    // 3. Список підтверджених друзів та виявлених LAN-світів
     let mut friends_list = column![
         row![
-            text(format!("Друзі та LAN-світи ({})", app.friends.len()))
+            text(format!("Друзі та відкриті світи ({})", accepted.len()))
                 .font(fonts::UI_SEMIBOLD)
                 .size(14)
                 .color(p.text_secondary),
@@ -249,10 +391,10 @@ pub fn view_friends(app: &App, p: ThemePalette) -> Element<'_, Message> {
     ]
     .spacing(8);
 
-    if app.friends.is_empty() {
+    if accepted.is_empty() {
         friends_list = friends_list.push(
             container(
-                text("Список друзів порожній. Додай Friend Code друга або запусти другий EXMLauncher у тій самій мережі — LAN-світи з'являться автоматично.")
+                text("Поки що немає підтверджених друзів. Поділися своїм Friend Code зверху або встав код друга вище — запит прийде напряму через інтернет.")
                     .size(12.5)
                     .color(p.text_secondary),
             )
@@ -261,7 +403,7 @@ pub fn view_friends(app: &App, p: ThemePalette) -> Element<'_, Message> {
             .style(theme::subtle_row_style(p)),
         );
     } else {
-        for f in &app.friends {
+        for f in accepted {
             let (st_lbl, st_col) = match &f.presence {
                 PresenceStatus::Hosting => ("Хостить світ", p.accent_top),
                 PresenceStatus::Online => ("Онлайн", p.success),
@@ -277,7 +419,7 @@ pub fn view_friends(app: &App, p: ThemePalette) -> Element<'_, Message> {
                             .font(fonts::UI_SEMIBOLD)
                             .size(14)
                             .color(p.text_primary),
-                        badge(&f.friend_code.0, p.text_secondary, true),
+                        badge(short_friend_code(&f.friend_code.0), p.text_secondary, true),
                         badge(st_lbl, st_col, false),
                     ]
                     .spacing(7)
@@ -329,8 +471,10 @@ pub fn view_friends(app: &App, p: ThemePalette) -> Element<'_, Message> {
         }
     }
 
+    page_col = page_col.push(friends_list);
+
     container(
-        scrollable(column![header, host_card, add_join_row, friends_list].spacing(14))
+        scrollable(page_col)
             .height(Length::Fill)
             .style(theme::scrollable_style(p)),
     )

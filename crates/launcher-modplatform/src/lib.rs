@@ -34,6 +34,7 @@ use launcher_core::net_job::{DownloadItem, NetJob, build_http_client};
 use launcher_core::paths::AppPaths;
 use launcher_core::ports::ModPlatformPort;
 use launcher_core::runtime::EventSink;
+use launcher_core::task::TaskRegistry;
 
 use crate::content_store::{ContentStore, write_packwiz_index};
 use crate::curseforge::CurseForgeClient;
@@ -66,6 +67,7 @@ pub struct ModPlatformService {
     pending: Arc<RwLock<HashMap<ArtifactId, InterceptedArtifact>>>,
     dismissed_hashes: Arc<RwLock<HashSet<String>>>,
     sink: Arc<RwLock<Option<EventSink>>>,
+    tasks: Arc<RwLock<TaskRegistry>>,
     watcher: Arc<Mutex<Option<DownloadWatcherHandle>>>,
     instance_watcher: Arc<Mutex<Option<ActiveInstanceWatcherHandle>>>,
 }
@@ -103,6 +105,7 @@ impl ModPlatformService {
             pending: Arc::new(RwLock::new(HashMap::new())),
             dismissed_hashes: Arc::new(RwLock::new(dismissed_initial)),
             sink: Arc::new(RwLock::new(None)),
+            tasks: Arc::new(RwLock::new(TaskRegistry::new())),
             watcher: Arc::new(Mutex::new(None)),
             instance_watcher: Arc::new(Mutex::new(None)),
         }
@@ -151,75 +154,176 @@ impl ModPlatformService {
         let comps = mgr.load_components(instance_id).await?;
         let mc_ver = comps.minecraft_version().map(str::to_owned);
         let loader = comps.loader().map(|(k, _)| k);
-        let mods_dir = mgr.instance_dir(instance_id).join(&cfg.game_dir_name).join("mods");
+        let game_dir = mgr.instance_dir(instance_id).join(&cfg.game_dir_name);
 
         let mr = ModrinthClient::new(self.http.clone());
+        let root_proj = mr.get_project(&project_id).await.ok();
+        let root_title = root_proj
+            .as_ref()
+            .map(|p| p.title.clone())
+            .unwrap_or_else(|| project_id.clone());
+
         let sink = self.sink.read().await.clone();
+        let tasks = self.tasks.read().await.clone();
         let task_id = TaskId::new();
+        let cancel = tasks.register_for_instance(task_id, Some(instance_id));
+
         if let Some(s) = &sink {
             s.emit(CoreEvent::TaskStarted {
                 task_id,
-                title: format!("Встановлення з Modrinth ({project_id})"),
+                title: format!("Встановлення «{root_title}»"),
+                instance_id: Some(instance_id),
             })
             .await;
         }
 
+        let res = self
+            .install_modrinth_inner(
+                &mr,
+                &game_dir,
+                mc_ver.as_deref(),
+                loader,
+                project_id,
+                version_id,
+                root_proj,
+                task_id,
+                sink.as_ref(),
+                cancel,
+            )
+            .await;
+
+        tasks.unregister(task_id);
+        if let Some(s) = &sink {
+            let outcome = match &res {
+                Ok(()) => TaskOutcome::Succeeded,
+                Err(CoreError::Cancelled) => TaskOutcome::Cancelled,
+                Err(err) => TaskOutcome::Failed {
+                    message: err.to_string(),
+                },
+            };
+            s.emit(CoreEvent::TaskFinished { task_id, outcome }).await;
+        }
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn install_modrinth_inner(
+        &self,
+        mr: &ModrinthClient,
+        game_dir: &Path,
+        mc_ver: Option<&str>,
+        loader: Option<launcher_core::model::LoaderKind>,
+        project_id: String,
+        version_id: Option<String>,
+        root_proj: Option<crate::modrinth::ModrinthProject>,
+        task_id: TaskId,
+        sink: Option<&EventSink>,
+        cancel: CancellationToken,
+    ) -> CoreResult<()> {
         // Рекурсивний BFS-резолвінг обов'язкових залежностей.
         let mut queue: VecDeque<(String, Option<String>)> = VecDeque::new();
-        queue.push_back((project_id, version_id));
+        queue.push_back((project_id.clone(), version_id));
         let mut visited_projects: HashSet<String> = HashSet::new();
         let mut resolved = Vec::new();
+        let mut root_proj = root_proj;
 
         while let Some((pid, vid)) = queue.pop_front() {
+            if cancel.is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
             if !visited_projects.insert(pid.clone()) {
                 continue;
             }
+            let proj = if pid == project_id {
+                root_proj.take()
+            } else {
+                mr.get_project(&pid).await.ok()
+            };
+            let proj_type = proj
+                .as_ref()
+                .map(|p| p.project_type.to_ascii_lowercase())
+                .unwrap_or_else(|| "mod".to_owned());
+            let display_name = proj
+                .as_ref()
+                .map(|p| p.title.clone())
+                .unwrap_or_else(|| pid.clone());
+
+            // Для ресурспаків, шейдерів і датапаків мод-лоадер (`fabric`/`neoforge`) НЕ передаємо!
+            let is_non_mod = matches!(
+                proj_type.as_str(),
+                "resourcepack" | "shader" | "datapack"
+            );
+            let effective_loader = if is_non_mod { None } else { loader };
+
             let ver = if let Some(v) = vid {
                 mr.get_version(&v).await?
             } else {
-                let list = mr
-                    .get_project_versions(&pid, mc_ver.as_deref(), loader)
+                let mut list = mr
+                    .get_project_versions(&pid, mc_ver, effective_loader)
                     .await?;
+                // Фолбек для ресурспаків / шейдерів / датапаків (часто ще не тегнуть нову версію MC 26.x).
+                if list.is_empty() && is_non_mod {
+                    list = mr.get_project_versions(&pid, None, None).await?;
+                }
                 list.into_iter().next().ok_or_else(|| {
+                    let mc_label = mc_ver.unwrap_or("обраної версії");
+                    let loader_label = match effective_loader {
+                        Some(l) => format!(" ({l:?})"),
+                        None => String::new(),
+                    };
                     CoreError::NotFound(format!(
-                        "немає сумісної версії {pid} для MC {} / {:?}",
-                        mc_ver.as_deref().unwrap_or("?"),
-                        loader
+                        "Не знайдено сумісну версію «{display_name}» для Minecraft {mc_label}{loader_label}"
                     ))
                 })?
             };
 
-            for dep in &ver.dependencies {
-                if dep.dependency_type.eq_ignore_ascii_case("required")
-                    && let Some(dep_pid) = &dep.project_id
-                    && !visited_projects.contains(dep_pid)
-                {
-                    queue.push_back((dep_pid.clone(), dep.version_id.clone()));
+            if !is_non_mod {
+                for dep in &ver.dependencies {
+                    if dep.dependency_type.eq_ignore_ascii_case("required")
+                        && let Some(dep_pid) = &dep.project_id
+                        && !visited_projects.contains(dep_pid)
+                    {
+                        queue.push_back((dep_pid.clone(), dep.version_id.clone()));
+                    }
                 }
             }
 
-            let proj = mr.get_project(&ver.project_id).await.ok();
-            resolved.push((proj, ver));
+            let proj = match proj {
+                Some(p) => Some(p),
+                None => mr.get_project(&ver.project_id).await.ok(),
+            };
+            resolved.push((proj, proj_type, ver));
         }
 
         let staging_dir = self.paths.cache_dir().join("staging");
         let mut dl_items = Vec::new();
         let mut staged_meta = Vec::new();
 
-        for (proj, ver) in resolved {
+        for (proj, proj_type, ver) in resolved {
             let Some(file) = ver.primary_file() else {
                 continue;
             };
-            // Pre-download перевірка в ContentStore (Ідея #14): якщо точний файл уже є — лінкуємо без скачування!
-            if let Some(cached) = self
-                .store
-                .find_cached(
-                    ContentPlatform::Modrinth,
-                    &ver.project_id,
-                    &ver.id,
-                    &file.filename,
-                )
+            let target_subdir = match proj_type.as_str() {
+                "resourcepack" => "resourcepacks",
+                "shader" => "shaderpacks",
+                "datapack" => "datapacks",
+                _ => "mods",
+            };
+            let target_dir = game_dir.join(target_subdir);
+            tokio::fs::create_dir_all(&target_dir)
                 .await
+                .map_err(|e| CoreError::io(&target_dir, e))?;
+
+            if target_subdir == "mods"
+                && let Some(cached) = self
+                    .store
+                    .find_cached(
+                        ContentPlatform::Modrinth,
+                        &ver.project_id,
+                        &ver.id,
+                        &file.filename,
+                    )
+                    .await
             {
                 let title = proj
                     .as_ref()
@@ -234,10 +338,10 @@ impl ModPlatformService {
                     version_id: ver.id.clone(),
                 };
                 self.store
-                    .link_to_dir(&cached.sha256, &file.filename, &mods_dir)
+                    .link_to_dir(&cached.sha256, &file.filename, &target_dir)
                     .await?;
                 write_packwiz_index(
-                    &mods_dir,
+                    &target_dir,
                     &slug,
                     &title,
                     &file.filename,
@@ -256,89 +360,84 @@ impl ModPlatformService {
                 sha256: file.hashes.get("sha256").cloned(),
                 size: (file.size > 0).then_some(file.size),
             });
-            staged_meta.push((proj, ver, staged_path));
+            staged_meta.push((proj, target_subdir, target_dir, ver, staged_path));
         }
 
         if !dl_items.is_empty() {
-            let dl_res = NetJob::new(dl_items)
+            NetJob::new(dl_items)
                 .execute_with_progress(
                     &self.http,
                     task_id,
                     TaskStage::Downloading,
-                    sink.as_ref(),
-                    CancellationToken::new(),
+                    sink,
+                    cancel,
                 )
-                .await;
-
-            if let Err(err) = dl_res {
-                if let Some(s) = &sink {
-                    s.emit(CoreEvent::TaskFinished {
-                        task_id,
-                        outcome: TaskOutcome::Failed {
-                            message: err.to_string(),
-                        },
-                    })
-                    .await;
-                }
-                return Err(err);
-            }
+                .await?;
         }
 
-        for (proj, ver, staged_path) in staged_meta {
+        for (proj, target_subdir, target_dir, ver, staged_path) in staged_meta {
             let Some(file) = ver.primary_file() else {
                 continue;
             };
-            let title = proj
-                .as_ref()
-                .map(|p| p.title.clone())
-                .unwrap_or_else(|| ver.name.clone());
-            let slug = proj
-                .as_ref()
-                .map(|p| p.slug.clone())
-                .unwrap_or_else(|| ver.project_id.clone());
-            let src = ModSource::Modrinth {
-                project_id: ver.project_id.clone(),
-                version_id: ver.id.clone(),
-            };
-            let meta = launcher_core::model::ArtifactMetadata {
-                platform: ContentPlatform::Modrinth,
-                title: title.clone(),
-                slug: Some(slug.clone()),
-                project_id: ver.project_id.clone(),
-                version_id: Some(ver.id.clone()),
-                version_name: Some(ver.version_number.clone()),
-                icon_url: proj.and_then(|p| p.icon_url),
-                game_versions: ver.game_versions.clone(),
-                loaders: ver.parsed_loaders(),
-            };
+            if target_subdir == "mods" {
+                let title = proj
+                    .as_ref()
+                    .map(|p| p.title.clone())
+                    .unwrap_or_else(|| ver.name.clone());
+                let slug = proj
+                    .as_ref()
+                    .map(|p| p.slug.clone())
+                    .unwrap_or_else(|| ver.project_id.clone());
+                let src = ModSource::Modrinth {
+                    project_id: ver.project_id.clone(),
+                    version_id: ver.id.clone(),
+                };
+                let meta = launcher_core::model::ArtifactMetadata {
+                    platform: ContentPlatform::Modrinth,
+                    title: title.clone(),
+                    slug: Some(slug.clone()),
+                    project_id: ver.project_id.clone(),
+                    version_id: Some(ver.id.clone()),
+                    version_name: Some(ver.version_number.clone()),
+                    icon_url: proj.and_then(|p| p.icon_url),
+                    game_versions: ver.game_versions.clone(),
+                    loaders: ver.parsed_loaders(),
+                };
 
-            let stored = self
-                .store
-                .ingest_file(&staged_path, file.filename.clone(), Some(meta), Some(src.clone()))
+                let stored = self
+                    .store
+                    .ingest_file(
+                        &staged_path,
+                        file.filename.clone(),
+                        Some(meta),
+                        Some(src.clone()),
+                    )
+                    .await?;
+                self.store
+                    .link_to_dir(&stored.sha256, &file.filename, &target_dir)
+                    .await?;
+                write_packwiz_index(
+                    &target_dir,
+                    &slug,
+                    &title,
+                    &file.filename,
+                    Some(&file.url),
+                    &stored.sha256,
+                    Some(&src),
+                )
                 .await?;
-            self.store
-                .link_to_dir(&stored.sha256, &file.filename, &mods_dir)
-                .await?;
-            write_packwiz_index(
-                &mods_dir,
-                &slug,
-                &title,
-                &file.filename,
-                Some(&file.url),
-                &stored.sha256,
-                Some(&src),
-            )
-            .await?;
-            let _ = tokio::fs::remove_file(&staged_path).await;
+                let _ = tokio::fs::remove_file(&staged_path).await;
+            } else {
+                let dest = safe_join(&target_dir, Path::new(&file.filename))?;
+                if tokio::fs::rename(&staged_path, &dest).await.is_err() {
+                    tokio::fs::copy(&staged_path, &dest)
+                        .await
+                        .map_err(|e| CoreError::io(&dest, e))?;
+                    let _ = tokio::fs::remove_file(&staged_path).await;
+                }
+            }
         }
 
-        if let Some(s) = &sink {
-            s.emit(CoreEvent::TaskFinished {
-                task_id,
-                outcome: TaskOutcome::Succeeded,
-            })
-            .await;
-        }
         Ok(())
     }
 
@@ -359,49 +458,128 @@ impl ModPlatformService {
         let comps = mgr.load_components(instance_id).await?;
         let mc_ver = comps.minecraft_version().map(str::to_owned);
         let loader = comps.loader().map(|(k, _)| k);
-        let mods_dir = mgr.instance_dir(instance_id).join(&cfg.game_dir_name).join("mods");
+        let game_dir = mgr.instance_dir(instance_id).join(&cfg.game_dir_name);
+
+        let root_mod = cf.get_mod(api_key.as_deref(), mod_id).await.ok();
+        let root_title = root_mod
+            .as_ref()
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| format!("CurseForge #{mod_id}"));
 
         let sink = self.sink.read().await.clone();
+        let tasks = self.tasks.read().await.clone();
         let task_id = TaskId::new();
+        let cancel = tasks.register_for_instance(task_id, Some(instance_id));
+
         if let Some(s) = &sink {
             s.emit(CoreEvent::TaskStarted {
                 task_id,
-                title: format!("Встановлення з CurseForge (#{mod_id})"),
+                title: format!("Встановлення «{root_title}»"),
+                instance_id: Some(instance_id),
             })
             .await;
         }
 
+        let res = self
+            .install_curseforge_inner(
+                &cf,
+                api_key.as_deref(),
+                &game_dir,
+                mc_ver.as_deref(),
+                loader,
+                mod_id,
+                version_id,
+                root_mod,
+                task_id,
+                sink.as_ref(),
+                cancel,
+            )
+            .await;
+
+        tasks.unregister(task_id);
+        if let Some(s) = &sink {
+            let outcome = match &res {
+                Ok(()) => TaskOutcome::Succeeded,
+                Err(CoreError::Cancelled) => TaskOutcome::Cancelled,
+                Err(err) => TaskOutcome::Failed {
+                    message: err.to_string(),
+                },
+            };
+            s.emit(CoreEvent::TaskFinished { task_id, outcome }).await;
+        }
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn install_curseforge_inner(
+        &self,
+        cf: &CurseForgeClient,
+        api_key: Option<&str>,
+        game_dir: &Path,
+        mc_ver: Option<&str>,
+        loader: Option<launcher_core::model::LoaderKind>,
+        mod_id: u64,
+        version_id: Option<String>,
+        root_mod: Option<crate::curseforge::CfMod>,
+        task_id: TaskId,
+        sink: Option<&EventSink>,
+        cancel: CancellationToken,
+    ) -> CoreResult<()> {
         let mut queue: VecDeque<(u64, Option<u64>)> = VecDeque::new();
         let parsed_fid = version_id.and_then(|v| v.parse::<u64>().ok());
         queue.push_back((mod_id, parsed_fid));
         let mut visited = HashSet::new();
         let mut resolved = Vec::new();
+        let mut root_mod = root_mod;
 
         while let Some((mid, fid)) = queue.pop_front() {
+            if cancel.is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
             if !visited.insert(mid) {
                 continue;
             }
-            let file = if let Some(f) = fid {
-                cf.get_file(api_key.as_deref(), mid, f).await?
+            let cf_mod = if mid == mod_id {
+                root_mod.take()
             } else {
-                let files = cf
-                    .get_mod_files(api_key.as_deref(), mid, mc_ver.as_deref(), loader)
+                cf.get_mod(api_key, mid).await.ok()
+            };
+            let class_id = cf_mod.as_ref().map(|m| m.class_id).unwrap_or(6);
+            let display_name = cf_mod
+                .as_ref()
+                .map(|m| m.name.clone())
+                .unwrap_or_else(|| format!("CurseForge #{mid}"));
+            let is_non_mod = matches!(class_id, 12 | 6552);
+            let effective_loader = if is_non_mod { None } else { loader };
+
+            let file = if let Some(f) = fid {
+                cf.get_file(api_key, mid, f).await?
+            } else {
+                let mut files = cf
+                    .get_mod_files(api_key, mid, mc_ver, effective_loader)
                     .await?;
+                if files.is_empty() && is_non_mod {
+                    files = cf.get_mod_files(api_key, mid, None, None).await?;
+                }
                 files.into_iter().next().ok_or_else(|| {
-                    CoreError::NotFound(format!("немає сумісного файлу CurseForge #{mid}"))
+                    CoreError::NotFound(format!(
+                        "Не знайдено сумісний файл «{display_name}» для Minecraft {}",
+                        mc_ver.unwrap_or("обраної версії")
+                    ))
                 })?
             };
 
-            for dep in &file.dependencies {
-                if dep.relation_type == 3 && !visited.contains(&dep.mod_id) {
-                    queue.push_back((dep.mod_id, None));
+            if !is_non_mod {
+                for dep in &file.dependencies {
+                    if dep.relation_type == 3 && !visited.contains(&dep.mod_id) {
+                        queue.push_back((dep.mod_id, None));
+                    }
                 }
             }
-            let cf_mod = cf.get_mod(api_key.as_deref(), mid).await.ok();
-            resolved.push((cf_mod, file));
+            resolved.push((cf_mod, class_id, file));
         }
 
-        let cf_http = if let Some(k) = api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let cf_http = if let Some(k) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
             let mut headers = reqwest::header::HeaderMap::new();
             if let Ok(val) = reqwest::header::HeaderValue::from_str(k) {
                 headers.insert("x-api-key", val);
@@ -419,17 +597,27 @@ impl ModPlatformService {
         let mut dl_items = Vec::new();
         let mut staged = Vec::new();
 
-        for (cf_mod, file) in resolved {
-            // Pre-download перевірка в ContentStore (Ідея #14): якщо точний файл уже є — лінкуємо без скачування!
-            if let Some(cached) = self
-                .store
-                .find_cached(
-                    ContentPlatform::CurseForge,
-                    &file.mod_id.to_string(),
-                    &file.id.to_string(),
-                    &file.file_name,
-                )
+        for (cf_mod, class_id, file) in resolved {
+            let target_subdir = match class_id {
+                12 => "resourcepacks",
+                6552 => "shaderpacks",
+                _ => "mods",
+            };
+            let target_dir = game_dir.join(target_subdir);
+            tokio::fs::create_dir_all(&target_dir)
                 .await
+                .map_err(|e| CoreError::io(&target_dir, e))?;
+
+            if target_subdir == "mods"
+                && let Some(cached) = self
+                    .store
+                    .find_cached(
+                        ContentPlatform::CurseForge,
+                        &file.mod_id.to_string(),
+                        &file.id.to_string(),
+                        &file.file_name,
+                    )
+                    .await
             {
                 let title = cf_mod
                     .as_ref()
@@ -444,10 +632,10 @@ impl ModPlatformService {
                     file_id: file.id,
                 };
                 self.store
-                    .link_to_dir(&cached.sha256, &file.file_name, &mods_dir)
+                    .link_to_dir(&cached.sha256, &file.file_name, &target_dir)
                     .await?;
                 write_packwiz_index(
-                    &mods_dir,
+                    &target_dir,
                     &slug,
                     &title,
                     &file.file_name,
@@ -460,7 +648,7 @@ impl ModPlatformService {
             }
             let url = file.download_url.clone().ok_or_else(|| {
                 CoreError::LaunchFailed(format!(
-                    "автор моду «{}» заблокував пряме API-завантаження на CurseForge — завантажте файл у браузері, і download-interceptor автоматично перехопить його",
+                    "Автор «{}» заблокував пряме API-завантаження на CurseForge — завантажте файл у браузері, і Smart Download Watcher перехопить його автоматично",
                     file.display_name
                 ))
             })?;
@@ -472,7 +660,7 @@ impl ModPlatformService {
                 sha256: None,
                 size: (file.file_length > 0).then_some(file.file_length),
             });
-            staged.push((cf_mod, file, staged_path));
+            staged.push((cf_mod, target_subdir, target_dir, file, staged_path));
         }
 
         if !dl_items.is_empty() {
@@ -481,53 +669,56 @@ impl ModPlatformService {
                     &cf_http,
                     task_id,
                     TaskStage::Downloading,
-                    sink.as_ref(),
-                    CancellationToken::new(),
+                    sink,
+                    cancel,
                 )
                 .await?;
         }
 
-        for (cf_mod, file, staged_path) in staged {
-            let title = cf_mod
-                .as_ref()
-                .map(|m| m.name.clone())
-                .unwrap_or_else(|| file.display_name.clone());
-            let slug = cf_mod
-                .as_ref()
-                .map(|m| m.slug.clone())
-                .unwrap_or_else(|| format!("cf-{}", file.mod_id));
-            let src = ModSource::CurseForge {
-                project_id: file.mod_id,
-                file_id: file.id,
-            };
+        for (cf_mod, target_subdir, target_dir, file, staged_path) in staged {
+            if target_subdir == "mods" {
+                let title = cf_mod
+                    .as_ref()
+                    .map(|m| m.name.clone())
+                    .unwrap_or_else(|| file.display_name.clone());
+                let slug = cf_mod
+                    .as_ref()
+                    .map(|m| m.slug.clone())
+                    .unwrap_or_else(|| format!("cf-{}", file.mod_id));
+                let src = ModSource::CurseForge {
+                    project_id: file.mod_id,
+                    file_id: file.id,
+                };
 
-            let stored = self
-                .store
-                .ingest_file(&staged_path, file.file_name.clone(), None, Some(src.clone()))
+                let stored = self
+                    .store
+                    .ingest_file(&staged_path, file.file_name.clone(), None, Some(src.clone()))
+                    .await?;
+                self.store
+                    .link_to_dir(&stored.sha256, &file.file_name, &target_dir)
+                    .await?;
+                write_packwiz_index(
+                    &target_dir,
+                    &slug,
+                    &title,
+                    &file.file_name,
+                    file.download_url.as_deref(),
+                    &stored.sha256,
+                    Some(&src),
+                )
                 .await?;
-            self.store
-                .link_to_dir(&stored.sha256, &file.file_name, &mods_dir)
-                .await?;
-            write_packwiz_index(
-                &mods_dir,
-                &slug,
-                &title,
-                &file.file_name,
-                file.download_url.as_deref(),
-                &stored.sha256,
-                Some(&src),
-            )
-            .await?;
-            let _ = tokio::fs::remove_file(&staged_path).await;
+                let _ = tokio::fs::remove_file(&staged_path).await;
+            } else {
+                let dest = safe_join(&target_dir, Path::new(&file.file_name))?;
+                if tokio::fs::rename(&staged_path, &dest).await.is_err() {
+                    tokio::fs::copy(&staged_path, &dest)
+                        .await
+                        .map_err(|e| CoreError::io(&dest, e))?;
+                    let _ = tokio::fs::remove_file(&staged_path).await;
+                }
+            }
         }
 
-        if let Some(s) = &sink {
-            s.emit(CoreEvent::TaskFinished {
-                task_id,
-                outcome: TaskOutcome::Succeeded,
-            })
-            .await;
-        }
         Ok(())
     }
 }
@@ -878,6 +1069,182 @@ impl ModPlatformPort for ModPlatformService {
         Ok(())
     }
 
+    async fn attach_tasks(&self, tasks: TaskRegistry) -> CoreResult<()> {
+        *self.tasks.write().await = tasks;
+        Ok(())
+    }
+
+    async fn install_online_modpack(
+        &self,
+        platform: ContentPlatform,
+        project_id: String,
+        version_id: Option<String>,
+        title: Option<String>,
+    ) -> CoreResult<InstanceId> {
+        let sink = self.sink.read().await.clone();
+        let tasks = self.tasks.read().await.clone();
+        let pack_label = title
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&project_id)
+            .to_owned();
+
+        match platform {
+            ContentPlatform::Ftb => {
+                providers::install_ftb_pack(
+                    &self.http,
+                    &self.paths,
+                    &project_id,
+                    sink.as_ref(),
+                )
+                .await
+            }
+            ContentPlatform::Modrinth | ContentPlatform::Unknown => {
+                let mr = ModrinthClient::new(self.http.clone());
+                let task_id = TaskId::new();
+                let cancel = tasks.register(task_id);
+                if let Some(s) = &sink {
+                    s.emit(CoreEvent::TaskStarted {
+                        task_id,
+                        title: format!("Завантаження модпаку «{pack_label}»"),
+                        instance_id: None,
+                    })
+                    .await;
+                }
+
+                let dl_res: CoreResult<PathBuf> = async {
+                    let ver = if let Some(vid) = version_id {
+                        mr.get_version(&vid).await?
+                    } else {
+                        let list = mr.get_project_versions(&project_id, None, None).await?;
+                        list.into_iter().next().ok_or_else(|| {
+                            CoreError::NotFound(format!(
+                                "Не знайдено жодної версії модпаку «{pack_label}» на Modrinth"
+                            ))
+                        })?
+                    };
+                    let file = ver.primary_file().ok_or_else(|| {
+                        CoreError::NotFound(format!(
+                            "У версії модпаку «{pack_label}» відсутній .mrpack файл"
+                        ))
+                    })?;
+                    let cache_dir = self.paths.cache_dir().join("modpacks");
+                    tokio::fs::create_dir_all(&cache_dir)
+                        .await
+                        .map_err(|e| CoreError::io(&cache_dir, e))?;
+                    let dest = safe_join(&cache_dir, Path::new(&file.filename))?;
+                    NetJob::new(vec![DownloadItem {
+                        url: file.url.clone(),
+                        dest: dest.clone(),
+                        sha1: file.hashes.get("sha1").cloned(),
+                        sha256: file.hashes.get("sha256").cloned(),
+                        size: (file.size > 0).then_some(file.size),
+                    }])
+                    .execute_with_progress(
+                        &self.http,
+                        task_id,
+                        TaskStage::Downloading,
+                        sink.as_ref(),
+                        cancel,
+                    )
+                    .await?;
+                    Ok(dest)
+                }
+                .await;
+
+                tasks.unregister(task_id);
+                if let Some(s) = &sink {
+                    let outcome = match &dl_res {
+                        Ok(_) => TaskOutcome::Succeeded,
+                        Err(CoreError::Cancelled) => TaskOutcome::Cancelled,
+                        Err(err) => TaskOutcome::Failed {
+                            message: err.to_string(),
+                        },
+                    };
+                    s.emit(CoreEvent::TaskFinished { task_id, outcome }).await;
+                }
+
+                let pack_path = dl_res?;
+                self.import_modpack(pack_path).await
+            }
+            ContentPlatform::CurseForge => {
+                let mod_id: u64 = project_id.parse().map_err(|_| {
+                    CoreError::InvalidConfig(format!("Некоректний ID модпаку CurseForge: {project_id}"))
+                })?;
+                let api_key = self.cf_api_key.read().await.clone();
+                let cf = CurseForgeClient::new(self.http.clone());
+                let task_id = TaskId::new();
+                let cancel = tasks.register(task_id);
+                if let Some(s) = &sink {
+                    s.emit(CoreEvent::TaskStarted {
+                        task_id,
+                        title: format!("Завантаження модпаку «{pack_label}»"),
+                        instance_id: None,
+                    })
+                    .await;
+                }
+
+                let dl_res: CoreResult<PathBuf> = async {
+                    let file = if let Some(fid) = version_id.and_then(|v| v.parse::<u64>().ok()) {
+                        cf.get_file(api_key.as_deref(), mod_id, fid).await?
+                    } else {
+                        let files = cf.get_mod_files(api_key.as_deref(), mod_id, None, None).await?;
+                        files.into_iter().next().ok_or_else(|| {
+                            CoreError::NotFound(format!(
+                                "Не знайдено файлу модпаку «{pack_label}» на CurseForge"
+                            ))
+                        })?
+                    };
+                    let url = file.download_url.clone().ok_or_else(|| {
+                        CoreError::LaunchFailed(format!(
+                            "Автор модпаку «{pack_label}» заблокував пряме API-завантаження на CurseForge — завантажте .zip у браузері, і Smart Download Watcher підхопить його автоматично"
+                        ))
+                    })?;
+                    let cache_dir = self.paths.cache_dir().join("modpacks");
+                    tokio::fs::create_dir_all(&cache_dir)
+                        .await
+                        .map_err(|e| CoreError::io(&cache_dir, e))?;
+                    let dest = safe_join(&cache_dir, Path::new(&file.file_name))?;
+                    NetJob::new(vec![DownloadItem {
+                        url,
+                        dest: dest.clone(),
+                        sha1: file.sha1().map(str::to_owned),
+                        sha256: None,
+                        size: (file.file_length > 0).then_some(file.file_length),
+                    }])
+                    .execute_with_progress(
+                        &self.http,
+                        task_id,
+                        TaskStage::Downloading,
+                        sink.as_ref(),
+                        cancel,
+                    )
+                    .await?;
+                    Ok(dest)
+                }
+                .await;
+
+                tasks.unregister(task_id);
+                if let Some(s) = &sink {
+                    let outcome = match &dl_res {
+                        Ok(_) => TaskOutcome::Succeeded,
+                        Err(CoreError::Cancelled) => TaskOutcome::Cancelled,
+                        Err(err) => TaskOutcome::Failed {
+                            message: err.to_string(),
+                        },
+                    };
+                    s.emit(CoreEvent::TaskFinished { task_id, outcome }).await;
+                }
+
+                let pack_path = dl_res?;
+                self.import_modpack(pack_path).await
+            }
+            _ => Err(CoreError::InvalidConfig(
+                "Ця платформа не підтримує автоматичне встановлення модпаків".into(),
+            )),
+        }
+    }
+
     async fn check_mod_updates(
         &self,
         instance_id: InstanceId,
@@ -1000,10 +1367,13 @@ impl ModPlatformPort for ModPlatformService {
 
         let task_id = TaskId::new();
         let sink = self.sink.read().await.clone();
+        let tasks = self.tasks.read().await.clone();
+        let cancel = tasks.register_for_instance(task_id, Some(instance_id));
         if let Some(s) = &sink {
             s.emit(CoreEvent::TaskStarted {
                 task_id,
                 title: format!("Оновлення {} модів", staged.len()),
+                instance_id: Some(instance_id),
             })
             .await;
         }
@@ -1013,15 +1383,19 @@ impl ModPlatformPort for ModPlatformService {
                 task_id,
                 TaskStage::Downloading,
                 sink.as_ref(),
-                CancellationToken::new(),
+                cancel,
             )
             .await;
+        tasks.unregister(task_id);
         if let Err(err) = dl_res {
             if let Some(s) = &sink {
                 s.emit(CoreEvent::TaskFinished {
                     task_id,
-                    outcome: TaskOutcome::Failed {
-                        message: err.to_string(),
+                    outcome: match &err {
+                        CoreError::Cancelled => TaskOutcome::Cancelled,
+                        _ => TaskOutcome::Failed {
+                            message: err.to_string(),
+                        },
                     },
                 })
                 .await;
