@@ -1,0 +1,30 @@
+[package]
+name = "exm_net"
+description = "Мережевий шар EXMLauncher: HTTP-завантажувач NetJob, автооновлення, mclo.gs, Ed25519 ідентичність, глобальний iroh P2P/Relay та соціальний тунель"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+exm_core.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+futures.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
+iroh.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+hex.workspace = true
+ring.workspace = true
+base64.workspace = true
+zip.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+tracing.workspace = true

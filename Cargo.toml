@@ -1,14 +1,15 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/launcher-core",
-    "crates/launcher-modplatform",
-    "crates/launcher-net",
-    "crates/launcher-ui",
+    "crates/exm_core",
+    "crates/exm_net",
+    "crates/exm_catalog",
+    "crates/exm_runtime",
+    "crates/exm_ui",
 ]
 
 [workspace.package]
-version = "0.2.2"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.91"
 license = "GPL-3.0-or-later"
@@ -17,9 +18,10 @@ repository = "https://github.com/exm/EXMLauncher"
 
 [workspace.dependencies]
 # --- внутрішні крейти ---
-launcher-core = { path = "crates/launcher-core" }
-launcher-modplatform = { path = "crates/launcher-modplatform" }
-launcher-net = { path = "crates/launcher-net" }
+exm_core = { path = "crates/exm_core" }
+exm_net = { path = "crates/exm_net" }
+exm_catalog = { path = "crates/exm_catalog" }
+exm_runtime = { path = "crates/exm_runtime" }
 
 # --- асинхронний рантайм і утиліти ---
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "fs", "process", "io-util", "time", "net"] }

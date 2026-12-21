@@ -26,10 +26,11 @@
 
 Проєкт побудований як Cargo Workspace із 4 крейтів:
 
-- `crates/launcher-core` — асинхронне ядро (метадані, інстанси, Java, запуск, скіни, інструменти, автооновлення, Discord RPC).
-- `crates/launcher-modplatform` — Modrinth / CurseForge, локальна мод-база, модпаки, перехоплювач завантажень, пакет оптимізації FPS.
-- `crates/launcher-net` — друзі, P2P/LAN-тунель, синхронізація модів, виділені сервери.
-- `crates/launcher-ui` — графічна оболонка на Iced 0.14.
+- `crates/exm_core` — фундаментальне ядро (доменні моделі, контракт `CoreCommand`/`CoreEvent`, порти, ФС, інстанси, хешування, NBT, аналіз крашів).
+- `crates/exm_net` — мережевий шар (HTTP `NetJob`, автооновлення, `mclo.gs`, Ed25519 ідентичність, глобальний `iroh` P2P/Relay, тунелі та генератор `sync-manifest.json`).
+- `crates/exm_catalog` — платформи контенту (Modrinth / CurseForge / FTB / Packwiz, `ContentStore`, модпаки, перехоплювач завантажень, оптимізатор FPS та `Mod Sync`).
+- `crates/exm_runtime` — виконавчий рантайм (актор `CoreBootstrap` + Composition Root, запуск Minecraft, Java Manager, лоадери, Mojang Meta, автентифікація, скіни, інструменти OS, Discord RPC, виділені сервери).
+- `crates/exm_ui` — графічна оболонка на Iced 0.14 (`exmlauncher`).
 
 ## Збірка з вихідного коду
 
@@ -49,8 +50,8 @@ cargo test --workspace
 
 ```bash
 install -Dm755 target/release/exmlauncher ~/.local/bin/exmlauncher
-install -Dm644 crates/launcher-ui/assets/exmlauncher.png ~/.local/share/icons/hicolor/256x256/apps/exmlauncher.png
-install -Dm644 crates/launcher-ui/assets/exmlauncher.desktop ~/.local/share/applications/exmlauncher.desktop
+install -Dm644 crates/exm_ui/assets/exmlauncher.png ~/.local/share/icons/hicolor/256x256/apps/exmlauncher.png
+install -Dm644 crates/exm_ui/assets/exmlauncher.desktop ~/.local/share/applications/exmlauncher.desktop
 ```
 
 ## Випуск нової версії (GitHub Releases)

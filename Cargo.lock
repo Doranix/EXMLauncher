@@ -1595,6 +1595,136 @@ dependencies = [
 ]
 
 [[package]]
+name = "exm_catalog"
+version = "0.3.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "directories",
+ "exm_core",
+ "exm_net",
+ "futures",
+ "hex",
+ "notify",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "tracing",
+ "url",
+ "uuid",
+ "xattr",
+ "zip",
+]
+
+[[package]]
+name = "exm_core"
+version = "0.3.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "directories",
+ "flate2",
+ "hex",
+ "image",
+ "md-5",
+ "reqwest",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "tracing",
+ "uuid",
+ "zip",
+]
+
+[[package]]
+name = "exm_net"
+version = "0.3.0"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "chrono",
+ "exm_core",
+ "futures",
+ "hex",
+ "iroh",
+ "reqwest",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+ "zip",
+]
+
+[[package]]
+name = "exm_runtime"
+version = "0.3.0"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "chrono",
+ "directories",
+ "exm_catalog",
+ "exm_core",
+ "exm_net",
+ "flate2",
+ "futures",
+ "hex",
+ "image",
+ "keyring",
+ "md-5",
+ "num-bigint",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2 0.10.9",
+ "tar",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "tracing",
+ "url",
+ "uuid",
+ "zip",
+]
+
+[[package]]
+name = "exm_ui"
+version = "0.3.0"
+dependencies = [
+ "chrono",
+ "exm_core",
+ "exm_runtime",
+ "futures",
+ "iced",
+ "image",
+ "open",
+ "rfd",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "exr"
 version = "1.74.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3184,108 +3314,6 @@ dependencies = [
  "arrayvec",
  "euclid",
  "smallvec",
-]
-
-[[package]]
-name = "launcher-core"
-version = "0.2.2"
-dependencies = [
- "async-trait",
- "base64 0.23.1",
- "chrono",
- "directories",
- "flate2",
- "futures",
- "hex",
- "image",
- "keyring",
- "md-5",
- "num-bigint",
- "reqwest",
- "serde",
- "serde_json",
- "sha1",
- "sha2 0.10.9",
- "tar",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "toml",
- "tracing",
- "url",
- "uuid",
- "zip",
-]
-
-[[package]]
-name = "launcher-modplatform"
-version = "0.2.2"
-dependencies = [
- "async-trait",
- "chrono",
- "directories",
- "futures",
- "hex",
- "launcher-core",
- "notify",
- "reqwest",
- "serde",
- "serde_json",
- "sha1",
- "sha2 0.10.9",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "toml",
- "tracing",
- "url",
- "uuid",
- "xattr",
- "zip",
-]
-
-[[package]]
-name = "launcher-net"
-version = "0.2.2"
-dependencies = [
- "async-trait",
- "base64 0.23.1",
- "chrono",
- "futures",
- "hex",
- "iroh",
- "launcher-core",
- "launcher-modplatform",
- "reqwest",
- "ring",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "toml",
- "tracing",
- "uuid",
- "zip",
-]
-
-[[package]]
-name = "launcher-ui"
-version = "0.2.2"
-dependencies = [
- "chrono",
- "futures",
- "iced",
- "image",
- "launcher-core",
- "launcher-modplatform",
- "launcher-net",
- "open",
- "rfd",
- "tokio",
- "tracing",
- "uuid",
 ]
 
 [[package]]
